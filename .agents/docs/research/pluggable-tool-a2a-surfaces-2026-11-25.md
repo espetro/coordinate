@@ -98,7 +98,7 @@ sender -> [address resolution] -> [mailbox core] -> [delivery adapter] -> recipi
 
 ### Why not just adopt Agent Relay wholesale
 
-Evaluated seriously because it is open source and TypeScript (C). Reasons against as the core: it is a server plus cloud-workspace product whose durability model is not kill -9-clean local SQLite, its unit of identity is the session transcript rather than the durable job, and depending on it for the core would put a fast-moving external product inside coordinate's availability-over-consistency guarantee. Reasons for as an adapter: it is the only shipping implementation of hook-based delivery into running Claude Code/Codex sessions, it has the team/cross-machine story coordinate lacks, and the user explicitly asked. The seam design gets both: native local-first core, Agent Relay as a plug.
+Evaluated seriously because it is open source and TypeScript (C). Reasons against as the core: it is a server plus cloud-workspace product whose durability model is not kill -9-clean local SQLite, its unit of identity is the session transcript rather than the durable job, and depending on it for the core would put a fast-moving external product inside coordinate's availability-over-consistency guarantee. Reasons for as an adapter: it is a shipping implementation of hook-based delivery into running Claude Code/Codex sessions (no longer the only one; concord-mcp ships the same shape, MIT and local-SQLite-first, see `concord-mcp-vs-coordinate.md`), it has the team/cross-machine story coordinate lacks, and the user explicitly asked. The seam design gets both: native local-first core, Agent Relay as a plug.
 
 ### Interaction between the two surfaces (C)
 
