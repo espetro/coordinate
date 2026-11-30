@@ -9,12 +9,21 @@ import { env } from "./env.ts";
 import * as q from "./queue.ts";
 import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, type JobQuery, type SortKey } from "./readmodel.ts";
 import { renderJobsTable } from "./format-table.ts";
-import { ConfigError, defaultMaxRuntimeS, parseDurationSecs, validateConfig as cfgValidate } from "./config.ts";
+import { ConfigError, defaultMaxRuntimeS, observabilityMode, parseDurationSecs, validateConfig as cfgValidate } from "./config.ts";
+
+function cfgMode(): string {
+  try {
+    return observabilityMode();
+  } catch {
+    return "unknown";
+  }
+}
 
 function usage(): string {
   return (
     "usage: coordinate <verb> [args]\n" +
     "verbs: enqueue, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
+    "audit [--json] [--drift-only] classifies resident agent sessions as queued, seated, parked, unseated-t3 or ad-hoc; report-only\n" +
     "jobs [--status a,b] [--kind a,b] [--search TEXT] [--sort id|created|priority|status|runtime] [--asc|--desc] [--limit N] [--json] [--watch] prints a human table; --json emits one v1 job JSON object per line (see docs/machine-schema.md)\n" +
     "logs <id> prints the newest captured stdout and stderr; --attempt N reads that attempt, --json emits paths and byte counts, --follow tails new output\n" +
     "why <id> explains the job's live state: blockers, next step, log pointers (--json for the machine record)\n" +
@@ -796,6 +805,8 @@ async function main(): Promise<void> {
     let forceKey: string | null = null;
     let forceCost: number | null = null;
     let shellStr: string | null = null;
+    let failFast = false;
+    let seatLabel: string | null = null;
     const cmd: string[] = [];
     {
       let i = 0;
@@ -807,6 +818,13 @@ async function main(): Promise<void> {
           forceKey = rest[++i];
         } else if (t === "--cost") {
           forceCost = parseIntArg(rest[++i], "--cost");
+        } else if (t === "--fail-fast") {
+          // Fail immediately when the slot is full instead of queueing for it.
+          // The seat wrapper needs this: a provider that cannot get a seat
+          // should surface a start error to its caller, not hang the spawn.
+          failFast = true;
+        } else if (t === "--label") {
+          seatLabel = rest[++i];
         } else if (t === "--shell") {
           i = i + 1;
           if (i >= rest.length) {
@@ -870,13 +888,21 @@ async function main(): Promise<void> {
       process.exit(await runChild());
     }
     const { slotLimit } = await import("./config.ts");
-    if (cost > slotLimit(key)) {
-      process.stderr.write(JSON.stringify({ error: "ungrantable", key, cost, limit: slotLimit(key) }) + "\n");
+    // Machine keys follow the machine cap, other keys the static slot table.
+    const limit = key.startsWith("machine:") ? q.leaseLimit(db, key) : slotLimit(key);
+    if (cost > limit) {
+      process.stderr.write(JSON.stringify({ error: "ungrantable", key, cost, limit }) + "\n");
       process.exit(4);
     }
     const owner = "pid:" + process.pid;
     q.registerEntity(db, owner, "process", null);
     let grantId: string | null = q.acquireLease(db, key, owner, cost);
+    if (grantId === null && failFast) {
+      process.stderr.write(
+        JSON.stringify({ error: "seat_unavailable", key, cost, label: seatLabel }) + "\n",
+      );
+      process.exit(4);
+    }
     if (grantId === null) {
       let deadlineAt: number | null = null;
       if (waitDur !== null) {
@@ -1216,6 +1242,56 @@ async function main(): Promise<void> {
       throw e;
     }
     runTui(db, hooks);
+  } else if (verb === "audit") {
+    // Ground truth on which resident sessions coordinate admitted. Report-only:
+    // it never signals a process and never changes a lease (design section 5).
+    // --json emits one record per row plus a summary object; the default is a
+    // human table. --drift-only narrows the output to the unseated rows.
+    let asJson = false;
+    let driftOnly = false;
+    for (const t of rest) {
+      if (t === "--json") {
+        asJson = true;
+      } else if (t === "--drift-only") {
+        driftOnly = true;
+      } else {
+        fail("audit: unknown argument " + t);
+      }
+    }
+    const { classify, driftRows, listProcs, summarize } = await import("./audit.ts");
+    const procs = listProcs();
+    const groups = q.jobProcessGroups(db);
+    const leases = q.listLeases(db);
+    const rows = classify({
+      procs,
+      leaseOwners: leases.map((l) => ({ owner: l.owner_id, key: l.key })),
+      runningJobs: groups.running,
+      parkedJobs: groups.parked,
+      nowPid: process.pid,
+    });
+    const drift = driftRows(rows);
+    if (asJson) {
+      const shown = driftOnly ? drift : rows;
+      for (const r of shown) {
+        process.stdout.write(JSON.stringify(r) + "\n");
+      }
+      process.stdout.write(JSON.stringify({ summary: summarize(rows), drift: drift.length, mode: cfgMode() }) + "\n");
+    } else {
+      const shown = driftOnly ? drift : rows;
+      for (const r of shown) {
+        process.stdout.write(
+          String(r.pid).padStart(7) + "  " + r.cls.padEnd(12) + "  " + (r.argv0.split("/").pop() || r.argv0).padEnd(12) + "  " + r.detail + "\n",
+        );
+      }
+      const s = summarize(rows);
+      process.stdout.write(
+        "\nqueued " + String(s["queued"]) + "  seated " + String(s["seated"]) + "  parked " + String(s["parked"]) +
+          "  unseated-t3 " + String(s["unseated-t3"]) + "  ad-hoc " + String(s["ad-hoc"]) + "\n",
+      );
+      if (drift.length > 0) {
+        process.stdout.write("drift: " + String(drift.length) + " session(s) nobody admitted\n");
+      }
+    }
   } else if (verb === "stats") {
     process.stdout.write(JSON.stringify(q.stats(db)) + "\n");
   } else if (verb === "dead") {

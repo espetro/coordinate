@@ -954,6 +954,15 @@ export function expiredRunning(db: Database): { id: number; kind: string; payloa
   ) as { id: number; kind: string; payload: string; pgid: number | null; pidfile: string | null }[];
 }
 
+// The process groups of the jobs that are running or parked, for the audit.
+// The pgid column holds the detached child's pid, which is also its group
+// leader, so a session that is a descendant of that child shares the group.
+export function jobProcessGroups(db: Database): { running: { jid: number; pgid: number | null }[]; parked: { jid: number; pgid: number | null }[] } {
+  const running = qAll(db, "SELECT id, pgid FROM jobs WHERE status='running'", []) as { id: number; pgid: number | null }[];
+  const parked = qAll(db, "SELECT id, pgid FROM jobs WHERE status='waiting'", []) as { id: number; pgid: number | null }[];
+  return { running: running.map((r) => ({ jid: r.id, pgid: r.pgid })), parked: parked.map((r) => ({ jid: r.id, pgid: r.pgid })) };
+}
+
 export function finalizeTimedOut(db: Database, jid: number, outcome: string): boolean {
   using _tx = writeTx(db);
   chargeRuntime(db, jid);
@@ -1137,6 +1146,17 @@ export function leaseUsedCost(db: Database, key: string): number {
   return row === null ? 0 : row.c;
 }
 
+// The capacity of a lease key. Machine keys follow the machine cap (the same
+// budget the queue's own job leases spend), every other key follows the
+// static [slots] table. A seat on "machine:<name>" therefore competes with
+// queued jobs for the device budget, which is the point of the seat.
+export function leaseLimit(db: Database, key: string): number {
+  if (key.startsWith("machine:")) {
+    return machineCap(db);
+  }
+  return cfg.slotLimit(key);
+}
+
 // Wake jobs parked on this key (the legacy waitOn/release path) only when
 // capacity might fit; waking on a saturated key just makes jobs respawn,
 // fail the acquire and park again, which is churn without progress.
@@ -1151,7 +1171,7 @@ function wakeParkedJobs(db: Database, key: string): void {
 // waiters never need to jump ahead: free units return monotonically and the
 // head consumes them.
 export function drainWaits(db: Database, key: string): void {
-  const limit = cfg.slotLimit(key);
+  const limit = leaseLimit(db, key);
   const now = Date.now() / 1000;
   for (;;) {
     const head = qOne(db, "SELECT * FROM waits WHERE key=? AND state='queued' ORDER BY id LIMIT 1", [key]) as Wait | null;
@@ -1223,7 +1243,7 @@ export function acquireLease(db: Database, key: string, owner: string, cost: num
   using _tx = writeTx(db);
   maintainLeases(db, [key]);
   const queued = qOne(db, "SELECT COUNT(*) AS c FROM waits WHERE key=? AND state='queued'", [key]) as { c: number };
-  if (queued.c === 0 && leaseUsedCost(db, key) + cost <= cfg.slotLimit(key)) {
+  if (queued.c === 0 && leaseUsedCost(db, key) + cost <= leaseLimit(db, key)) {
     const now = Date.now() / 1000;
     const grantId = newGrantId("g");
     qRun(db, "INSERT INTO leases(grant_id,key,owner_id,cost,acquired_at,lease_expires_at) VALUES(?,?,?,?,?,?)", [

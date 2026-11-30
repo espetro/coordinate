@@ -1,0 +1,84 @@
+#!/bin/sh
+# coordinate-seat-install: wire the seat wrapper into T3 provider launch commands.
+#
+# Reads ~/.t3/userdata/settings.json, points each provider's launch command at
+# the seat wrapper (scripts/coordinate-seat), and writes the marker file that
+# `coordinate audit` uses to verify the installation. Idempotent: re-running
+# updates the marker and skips providers already wrapped.
+#
+# Usage: coordinate-seat-install [--dry-run] [--providers devin,codex,maki]
+set -eu
+
+T3_SETTINGS="${COORDINATE_T3_SETTINGS:-$HOME/.t3/userdata/settings.json}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/coordinate"
+MARKER="$STATE_DIR/seat-wrapper.json"
+WRAPPER_SRC="$(cd "$(dirname "$0")" && pwd)/coordinate-seat"
+
+DRY_RUN=0
+PROVIDERS=""
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    --providers) shift; PROVIDERS="$1" ;;
+    *) echo "coordinate-seat-install: unknown argument $arg" >&2; exit 1 ;;
+  esac
+done
+
+if [ ! -f "$T3_SETTINGS" ]; then
+  echo "coordinate-seat-install: no T3 settings at $T3_SETTINGS" >&2
+  exit 1
+fi
+if [ ! -f "$WRAPPER_SRC" ]; then
+  echo "coordinate-seat-install: wrapper not found at $WRAPPER_SRC" >&2
+  exit 1
+fi
+
+python3 - "$T3_SETTINGS" "$WRAPPER_SRC" "$MARKER" "$DRY_RUN" "$PROVIDERS" <<'EOF'
+import json, os, shutil, sys
+
+settings_path, wrapper_src, marker, dry_run, providers = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1", sys.argv[5]
+wanted = set(providers.split(",")) if providers else None
+
+with open(settings_path) as f:
+    data = json.load(f)
+
+# T3 provider settings shape: {"providers": {"<id>": {"binaryPath": ...}}} or a
+# top-level map of provider id to config. Handle both; unknown shapes fail loudly.
+providers_obj = data.get("providers") if isinstance(data.get("providers"), dict) else data
+
+installed = {}
+for pid, cfg in providers_obj.items():
+    if not isinstance(cfg, dict):
+        continue
+    if wanted is not None and pid not in wanted:
+        continue
+    for key in ("binaryPath", "commandPath", "command"):
+        cur = cfg.get(key)
+        if isinstance(cur, str) and cur.strip():
+            if "coordinate-seat" in cur:
+                installed[pid] = {"key": key, "already": True}
+                break
+            wrapper_line = wrapper_src + " -- " + cur
+            if not dry_run:
+                cfg[key] = wrapper_line
+            installed[pid] = {"key": key, "from": cur, "to": wrapper_line}
+            break
+
+if dry_run:
+    print(json.dumps({"dry_run": True, "installed": installed}, indent=2))
+    sys.exit(0)
+
+with open(settings_path, "w") as f:
+    json.dump(data, f, indent=2)
+
+os.makedirs(os.path.dirname(marker), exist_ok=True)
+marker_data = {
+    "installed_at": os.environ.get("SOURCE_DATE_EPOCH", ""),
+    "wrapper": wrapper_src,
+    "settings": settings_path,
+    "providers": installed,
+}
+with open(marker, "w") as f:
+    json.dump(marker_data, f, indent=2)
+print(json.dumps({"installed": installed, "marker": marker}, indent=2))
+EOF

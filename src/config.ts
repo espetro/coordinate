@@ -5,7 +5,7 @@
 // unreadable or invalid fails with the file and line, never a silent fallback.
 
 import * as fs from "node:fs";
-import { configPath } from "./env.ts";
+import { configPath, env } from "./env.ts";
 
 export class ConfigError extends Error {
   public file: string;
@@ -550,6 +550,43 @@ export function parseDurationSecs(text: string): number | null {
   return v;
 }
 
+// [observability] mode from config.toml: "queue-only" (default) records only what
+// coordinate admitted, "full" turns on the process audit and its drift events.
+//
+// The knob is deliberately two-valued. A user who wants coordinate to stay a
+// queue gets queue-only with no daemon tick and no provider integration; a user
+// who wants to see sessions coordinate did not admit gets full.
+export type ObservabilityMode = "queue-only" | "full";
+
+export function observabilityMode(): ObservabilityMode {
+  const cf = readConfig();
+  if (cf === null) {
+    return "queue-only";
+  }
+  const obs = section(cf, "observability");
+  const raw = obs["mode"];
+  if (raw === undefined || raw === null) {
+    return "queue-only";
+  }
+  if (raw !== "queue-only" && raw !== "full") {
+    throw new ConfigError(cf.file, lineOf(cf, "observability.mode"), 'observability.mode must be "queue-only" or "full", got ' + JSON.stringify(raw));
+  }
+  return raw;
+}
+
+// True when the audit tick and the drift events are wanted. The env override
+// exists so a spike can turn full mode on for one run without editing config.
+export function observabilityFull(): boolean {
+  const envMode = env("OBSERVABILITY");
+  if (envMode !== null) {
+    if (envMode !== "queue-only" && envMode !== "full") {
+      throw new Error('COORDINATE_OBSERVABILITY must be "queue-only" or "full", got ' + JSON.stringify(envMode));
+    }
+    return envMode === "full";
+  }
+  return observabilityMode() === "full";
+}
+
 // [defaults] max_runtime from config.toml, so no job is unbounded unless capped at 0.
 export function defaultMaxRuntimeS(): number {
   const cf = readConfig();
@@ -588,6 +625,7 @@ export function validateConfig(): void {
   toolClasses();
   defaultMaxRuntimeS();
   agingConfig();
+  observabilityMode();
 }
 
 // [scheduler] aging configuration: priority aging for the claim order.

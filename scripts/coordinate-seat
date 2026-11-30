@@ -1,0 +1,42 @@
+#!/bin/sh
+# coordinate-seat: hold a coordinate seat for the lifetime of an agent session.
+#
+# T3 starts every agent session by running the provider's launch command. When
+# that command is this wrapper, the session holds a lease on the machine's
+# capacity for as long as it runs, whatever path started it: delegate_task,
+# a thread the user typed, a scheduled task, or the orchestrator itself.
+#
+# Fail fast: when no seat is free the wrapper exits 4 with a JSON error, so the
+# caller surfaces a start error instead of hanging on a spawn it cannot have.
+#
+# Usage: coordinate-seat [--cost N] [--key KEY] [--label TEXT] -- <command> [args...]
+set -eu
+
+COST=1
+KEY=""
+LABEL=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --cost) shift; COST="$1" ;;
+    --key) shift; KEY="$1" ;;
+    --label) shift; LABEL="$1" ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+if [ $# -eq 0 ]; then
+  echo '{"error":"seat_no_command"}' >&2
+  exit 64
+fi
+
+# The machine key is the device budget: seats and queued jobs compete for it.
+if [ -z "$KEY" ]; then
+  KEY="machine:${COORDINATE_MACHINE:-laptop}"
+fi
+
+if [ -z "$LABEL" ]; then
+  LABEL="seat:${T3CODE_THREAD_ID:-unknown}"
+fi
+
+exec coordinate run --key "$KEY" --cost "$COST" --fail-fast --label "$LABEL" -- "$@"
