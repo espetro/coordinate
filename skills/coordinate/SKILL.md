@@ -92,6 +92,20 @@ It exits with the tool's own code, passes unmatched commands straight through, a
 
 Exit 3 means the wait timed out, exit 4 cancelled or ungrantable. Stay alive while the tool runs: the default owner is your parent process, and dead owners are reaped (leases released, waits cancelled). The TTL (`COORDINATE_LEASE_S`, 30s) is the backstop; long runs heartbeat with `lease refresh`.
 
+## Seats and the audit
+
+Every resident agent session on a machine is either queued, seated, parked by coordinate, or reported as drift. `coordinate audit` is the ground truth: it walks the process table and classifies each agent process as `queued`, `seated`, `parked`, `unseated-t3` or `ad-hoc`, from the process group, the parent chain and the queue's own rows. It is report-only: it never signals a process and never changes a lease.
+
+```
+coordinate audit                # human table plus a summary line
+coordinate audit --json         # one record per row, then a summary object
+coordinate audit --drift-only   # only the sessions nobody admitted
+```
+
+`unseated-t3` and `ad-hoc` are drift: sessions that hold no coordinate capacity. Under `[observability] mode = "full"` in `config.toml`, the daemon runs the audit itself every lease TTL and emits a `session_drift` event when the drift set changes, so the feed records drift without anyone asking. The default mode is `queue-only`: coordinate records only what it admitted, and the daemon does not audit. `COORDINATE_OBSERVABILITY=full` turns full mode on for one run without editing the config.
+
+A seat is a lease on the device budget (`machine:<name>`), so seats and queued jobs compete for the same capacity. `coordinate run --fail-fast --label L -- CMD` takes a seat, runs the command and releases it, exiting 4 with `{"error":"seat_unavailable"}` instead of queueing when the budget is full. That is the shape the T3 provider wrapper (`scripts/coordinate-seat`) uses, so every session T3 starts holds a seat for its lifetime, whatever path started it.
+
 ## ACP agent sessions
 
 `enqueue --acp <agent> --cwd <dir> --prompt <text>` enqueues an ACP agent-session job: the daemon spawns the agent, speaks Agent Client Protocol over its stdio, and drives one turn. The `sessionId` is persisted into the job payload as soon as it exists, so a daemon that dies mid-turn and restarts resumes the SAME session via `session/load` instead of starting over. The agent comes from the registry (`--registry FILE`, JSON `{"<name>": {"command": ..., "args": [...]}}`; default `bench/agents.stub.json` relative to the daemon's cwd), or from `COORDINATE_ACP_CMD` which overrides the registry with one full command line for every `--acp` job.

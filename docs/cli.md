@@ -123,6 +123,36 @@ The acquirer polls the database itself, so grants work with no daemon running; a
 | `--prompt <text>` | Prompt text for `--acp` jobs |
 | `--registry <file>` | ACP agent registry JSON, `{"<name>": {"command": ..., "args": [...]}}`. Default: `bench/agents.stub.json` relative to the daemon's cwd |
 
+## Sessions, seats and drift
+
+`audit` is the ground truth on which resident agent sessions the device actually admitted. It walks the process table and classifies every agent process from structured state (process group, parent chain, lease rows), never from output parsing:
+
+| Class | Meaning |
+| --- | --- |
+| `queued` | The process group belongs to a running queue job |
+| `seated` | An ancestor holds a coordinate lease (the seat wrapper) |
+| `parked` | The process group belongs to a parked job |
+| `unseated-t3` | A T3 session with no seat: an ancestor is a T3 runtime process and no lease covers it |
+| `ad-hoc` | No job, no seat, no T3 parent |
+
+```
+coordinate audit                # human table plus a summary line
+coordinate audit --json         # one record per row, then a summary object
+coordinate audit --drift-only   # only the sessions nobody admitted
+```
+
+The audit is report-only: it never signals a process and never changes a lease. `unseated-t3` and `ad-hoc` are the drift classes.
+
+Under `[observability] mode = "full"` in `config.toml` the daemon runs the audit itself every lease TTL and emits a `session_drift` event when the drift set changes. The default mode is `queue-only`: coordinate records only what it admitted, and the daemon does not audit. `COORDINATE_OBSERVABILITY=full` enables full mode for one run.
+
+A seat is a lease on the device budget (`machine:<name>`), so seats and queued jobs compete for the same capacity:
+
+```
+coordinate run --key machine:laptop --cost 1 --fail-fast --label "t3:<thread>" -- devin acp
+```
+
+`--fail-fast` exits 4 with `{"error":"seat_unavailable"}` instead of queueing when the budget is full, which is what the T3 provider wrapper (`scripts/coordinate-seat`) needs: a provider that cannot get a seat should fail its start, not hang. `--label` records what the seat is for. The wrapper is installed by `scripts/coordinate-seat-install`, which writes a marker file under the state directory.
+
 ## Environment
 
 | Variable | Default | Meaning |
@@ -133,6 +163,7 @@ The acquirer polls the database itself, so grants work with no daemon running; a
 | `COORDINATE_MACHINE` | `laptop` | Name of this machine |
 | `COORDINATE_LEASE_S` | 30 | Seconds before a silent job counts as dead |
 | `COORDINATE_ACP_CMD` | (unset) | Overrides the registry: the full agent command line (space separated) spawned for every `--acp` job |
+| `COORDINATE_OBSERVABILITY` | (unset) | Overrides `[observability] mode` in config.toml: `queue-only` or `full` |
 
 ## ACP agent sessions
 
