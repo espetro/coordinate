@@ -17,9 +17,9 @@ KEY=""
 LABEL=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --cost) shift; COST="$1" ;;
-    --key) shift; KEY="$1" ;;
-    --label) shift; LABEL="$1" ;;
+    --cost) COST="$2"; shift 2 ;;
+    --key) KEY="$2"; shift 2 ;;
+    --label) LABEL="$2"; shift 2 ;;
     --) shift; break ;;
     *) break ;;
   esac
