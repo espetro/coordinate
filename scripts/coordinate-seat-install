@@ -1,26 +1,39 @@
 #!/bin/sh
 # coordinate-seat-install: wire the seat wrapper into T3 provider launch commands.
 #
-# Reads ~/.t3/userdata/settings.json, points each provider's launch command at
-# the seat wrapper (scripts/coordinate-seat), and writes the marker file that
-# `coordinate audit` uses to verify the installation. Idempotent: re-running
-# updates the marker and skips providers already wrapped.
+# Reads ~/.t3/userdata/settings.json (providerInstances), and for every provider
+# whose driver exposes a launch command, points that command at a generated shim
+# in $XDG_STATE_HOME/coordinate/t3-shims/. The shim execs
+# `coordinate-seat -- <original command> "$@"`, so the session holds a lease for
+# its lifetime whichever path started it. commandArgs/launchArgs are untouched.
 #
-# Usage: coordinate-seat-install [--dry-run] [--providers devin,codex,maki]
+# Driver -> settings key map (verified against t3 0.1.10 binary strings and the
+# live settings.json):
+#   acpRegistry  -> config.commandPath   (maki, kimi, agy, devin)
+#   codex        -> config.binaryPath    (codex_a; launchArgs preserved)
+#   claudeAgent  -> config.binaryPath    (maps to pathToClaudeCodeExecutable)
+#   opencode     -> config.binaryPath
+# Providers with no command key get one only when the binary resolves on PATH.
+#
+# Idempotent: providers already pointing into t3-shims are skipped.
+#
+# Usage: coordinate-seat-install [--dry-run] [--providers devin,maki]
 set -eu
 
 T3_SETTINGS="${COORDINATE_T3_SETTINGS:-$HOME/.t3/userdata/settings.json}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/coordinate"
+SHIM_DIR="$STATE_DIR/t3-shims"
 MARKER="$STATE_DIR/seat-wrapper.json"
-WRAPPER_SRC="$(cd "$(dirname "$0")" && pwd)/coordinate-seat"
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+WRAPPER_SRC="${COORDINATE_SEAT_WRAPPER:-$SELF_DIR/coordinate-seat}"
 
 DRY_RUN=0
 PROVIDERS=""
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run) DRY_RUN=1 ;;
-    --providers) shift; PROVIDERS="$1" ;;
-    *) echo "coordinate-seat-install: unknown argument $arg" >&2; exit 1 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --providers) shift; PROVIDERS="$1"; shift ;;
+    *) echo "coordinate-seat-install: unknown argument $1" >&2; exit 1 ;;
   esac
 done
 
@@ -33,39 +46,80 @@ if [ ! -f "$WRAPPER_SRC" ]; then
   exit 1
 fi
 
-python3 - "$T3_SETTINGS" "$WRAPPER_SRC" "$MARKER" "$DRY_RUN" "$PROVIDERS" <<'EOF'
+python3 - "$T3_SETTINGS" "$WRAPPER_SRC" "$SHIM_DIR" "$MARKER" "$DRY_RUN" "$PROVIDERS" <<'EOF'
 import json, os, shutil, sys
 
-settings_path, wrapper_src, marker, dry_run, providers = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1", sys.argv[5]
+settings_path, wrapper_src, shim_dir, marker, dry_run, providers = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5] == "1", sys.argv[6],
+)
 wanted = set(providers.split(",")) if providers else None
+
+# driver -> (config key, PATH fallback name used when no command is configured)
+DRIVER_KEYS = {
+    "acpRegistry": ("commandPath", None),
+    "codex": ("binaryPath", "codex"),
+    "claudeAgent": ("binaryPath", "claude"),
+    "opencode": ("binaryPath", "opencode"),
+    "cursor": ("binaryPath", "cursor-agent"),
+}
 
 with open(settings_path) as f:
     data = json.load(f)
 
-# T3 provider settings shape: {"providers": {"<id>": {"binaryPath": ...}}} or a
-# top-level map of provider id to config. Handle both; unknown shapes fail loudly.
-providers_obj = data.get("providers") if isinstance(data.get("providers"), dict) else data
+instances = data.get("providerInstances")
+if not isinstance(instances, dict):
+    print("coordinate-seat-install: no providerInstances object in settings", file=sys.stderr)
+    sys.exit(1)
 
 installed = {}
-for pid, cfg in providers_obj.items():
-    if not isinstance(cfg, dict):
+skipped = {}
+for pid, inst in instances.items():
+    if not isinstance(inst, dict):
         continue
     if wanted is not None and pid not in wanted:
         continue
-    for key in ("binaryPath", "commandPath", "command"):
-        cur = cfg.get(key)
-        if isinstance(cur, str) and cur.strip():
-            if "coordinate-seat" in cur:
-                installed[pid] = {"key": key, "already": True}
-                break
-            wrapper_line = wrapper_src + " -- " + cur
-            if not dry_run:
-                cfg[key] = wrapper_line
-            installed[pid] = {"key": key, "from": cur, "to": wrapper_line}
-            break
+    driver = inst.get("driver")
+    spec = DRIVER_KEYS.get(driver)
+    if spec is None:
+        skipped[pid] = "no known launch key for driver " + str(driver)
+        continue
+    key, fallback_bin = spec
+    cfg = inst.get("config")
+    if not isinstance(cfg, dict):
+        cfg = {}
+        inst["config"] = cfg
+    cur = cfg.get(key)
+    if isinstance(cur, str) and cur.strip():
+        if "t3-shims" in cur or "coordinate-seat" in cur:
+            installed[pid] = {"key": key, "already": True, "command": cur}
+            continue
+        original = os.path.expanduser(cur.strip())
+    elif fallback_bin:
+        resolved = shutil.which(fallback_bin)
+        if resolved is None:
+            skipped[pid] = "no " + key + " configured and '" + fallback_bin + "' not on PATH"
+            continue
+        original = resolved
+    else:
+        skipped[pid] = "no " + key + " configured for driver " + str(driver)
+        continue
+
+    shim = os.path.join(shim_dir, pid)
+    shim_text = (
+        "#!/bin/sh\n"
+        "# generated by coordinate-seat-install; seats this T3 provider session\n"
+        "exec " + wrapper_src + " --label t3:" + pid + " -- " + original + ' "$@"\n'
+    )
+    if not dry_run:
+        os.makedirs(shim_dir, exist_ok=True)
+        with open(shim, "w") as f:
+            f.write(shim_text)
+        os.chmod(shim, 0o755)
+        cfg[key] = shim
+    installed[pid] = {"key": key, "from": original, "to": shim, "dry_run": dry_run}
 
 if dry_run:
-    print(json.dumps({"dry_run": True, "installed": installed}, indent=2))
+    print(json.dumps({"dry_run": True, "installed": installed, "skipped": skipped}, indent=2))
     sys.exit(0)
 
 with open(settings_path, "w") as f:
@@ -73,12 +127,13 @@ with open(settings_path, "w") as f:
 
 os.makedirs(os.path.dirname(marker), exist_ok=True)
 marker_data = {
-    "installed_at": os.environ.get("SOURCE_DATE_EPOCH", ""),
+    "installed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
     "wrapper": wrapper_src,
     "settings": settings_path,
+    "shim_dir": shim_dir,
     "providers": installed,
 }
 with open(marker, "w") as f:
     json.dump(marker_data, f, indent=2)
-print(json.dumps({"installed": installed, "marker": marker}, indent=2))
+print(json.dumps({"installed": installed, "skipped": skipped, "marker": marker}, indent=2))
 EOF

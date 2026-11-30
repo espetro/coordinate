@@ -30,15 +30,17 @@ macOS `sandbox-exec` seatbelt profiles or Linux cgroups can bound a spawned agen
 
 ## Layer 4: make the compliant path the easy one
 
-- `coordinate enqueue --acp <agent>` (pending port from `legacy/python`): agent sessions are first-class jobs with durable `session/load` resume — enforcement plus a feature agents want.
+- `coordinate enqueue --acp <agent>`: agent sessions are first-class jobs with durable `session/load` resume — enforcement plus a feature agents want. In the 0.3.0 build.
 - `coordinate forward --exec` + the events feed: queued work is *more* observable than ad-hoc spawns, which pulls agents toward the queue.
 
 ## What we run
 
 | Device | Daemon | Cap | Guard | Seat wrapper | Audit |
 |---|---|---|---|---|---|
-| kinosmac | tmux `coordinate` | 10 (stored in the queue DB) | not installed | not installed (spike pending) | available, tick off (`observability: queue-only`) |
+| kinosmac | tmux `coordinate` (0.3.0) | 6 (stored in the queue DB) | not installed | installed 2026-11-30: `coordinate-seat-install` writes per-provider shims into `~/.local/state/coordinate/t3-shims/` and points `providerInstances.*.config.commandPath`/`binaryPath` at them; verified live, a claudeAgent delegate classified `seated` | available, tick off (`observability: queue-only`) |
 | ovhcloud VPS | systemd user unit `coordinate.service`, `COORDINATE_MACHINE=vps` | 8 (stored in the queue DB) | not installed | not installed | available, tick off |
+
+Seat coverage on kinosmac (verified against t3 0.1.10): acpRegistry providers via `commandPath` (maki, kimi, agy, devin), codex driver and claudeAgent/opencode via `binaryPath`. Sessions already running when the shims landed stay `unseated-t3` until their next spawn; `coordinate audit` is the drift report. antigravity has no known launch key and was skipped.
 
 The daemon records its machine name in the queue DB on claim, so `cap show` reports the daemon's identity even when the CLI process has no `COORDINATE_MACHINE` in its env (the common case over ssh). The forwarder resolves the same name from `queue.ts` `MACHINE`, so the daemon's events and the forwarder's message prefixes always agree.
 
