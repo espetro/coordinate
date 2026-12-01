@@ -8,7 +8,7 @@ image: https://coordinated.pages.dev/docs/assets/social.png
 
 coordinate's machine output is newline-delimited JSON. This page is the published contract for the v1 records. Additive fields are allowed within v1; renames and type changes require a new version number.
 
-The human table printed by `coordinate jobs` without `--json` is **outside this contract**. Its columns, truncation and age formats can change without a new version. Scripts and agents must read `coordinate jobs --json`. Without an id, `coordinate status` still prints tab-separated rows for compatibility. Those rows are also outside the contract.
+The human table printed by `coordinate jobs` without `--json` is **not the machine contract**. Its columns, truncation and age formats can change without a new version. Scripts and agents must read `coordinate jobs --json`. Without an id, `coordinate status` still prints tab-separated rows for compatibility. Those rows are not the machine contract either.
 
 ## Rules
 
