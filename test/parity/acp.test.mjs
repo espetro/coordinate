@@ -110,9 +110,16 @@ async function kill9Case(direct) {
 // Direct lane (no keeper): the lease expires, the second daemon requeues the
 // job and resumes the SAME session with session/load.
 test("test_acp_kill9_daemon_restarts_same_session", { timeout: 90000 }, async () => {
-  const { final, state, session } = await kill9Case(true);
+  const { final, state, session, r } = await kill9Case(true);
   assert.equal(final.attempts, 2, "the requeued attempt should have run");
   assert.equal(state.sessions[session].loads, 1, "the second attempt should have session/load'ed");
+  // The interruption is recorded with what the attempt ran under, so a future
+  // "do not charge daemon-caused interruptions" rule can be checked from events.
+  const requeued = rows(r, "SELECT data FROM events WHERE job_id=1 AND kind='requeued'").map((e) => JSON.parse(e.data));
+  assert.equal(requeued.length, 1);
+  assert.equal(requeued[0].reason, "lease expired");
+  assert.equal(requeued[0].keeper, false);
+  assert.match(requeued[0].owner, /./);
 });
 
 // Keeper lane: the agent keeps its turn, the second daemon adopts the run and

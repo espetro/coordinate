@@ -8,6 +8,7 @@ import type { Transaction } from "@cutils/sqlite";
 import type { BindValue, RunResult } from "@cutils/sqlite";
 import { configPath, dbPath, ensureParentDir, env } from "./env.ts";
 import * as cfg from "./config.ts";
+import { runDir } from "./runs.ts";
 export const cfgValidate = cfg.validateConfig;
 
 export const LEASE_S = Number(env("LEASE_S", "30"));
@@ -868,7 +869,11 @@ export function reap(db: Database): number[] {
     chargeRuntime(db, row.id);
   }
   // Kill survivors before the requeue commits, so a retry never runs beside the old attempt.
-  for (const row of qAll(db, "SELECT id, pgid, pidfile FROM jobs WHERE status='running' AND lease_expires_at<?", [now]) as { id: number; pgid: number | null; pidfile: string | null }[]) {
+  // What each interrupted attempt was running under, kept for the event: the
+  // facts that tell a daemon-caused interruption from a job failure.
+  const was = new Map<number, { owner: string | null; keeper: boolean }>();
+  for (const row of qAll(db, "SELECT id, pgid, pidfile, lease_owner, attempts FROM jobs WHERE status='running' AND lease_expires_at<?", [now]) as { id: number; pgid: number | null; pidfile: string | null; lease_owner: string | null; attempts: number }[]) {
+    was.set(row.id, { owner: row.lease_owner, keeper: fs.existsSync(path.join(runDir(row.id, row.attempts), "spawn.json")) });
     killOrphans(db, row.pgid, row.pidfile);
   }
   for (const row of qAll(
@@ -888,9 +893,12 @@ export function reap(db: Database): number[] {
     const attempt = (
       qOne(db, "SELECT attempts FROM jobs WHERE id=?", [r.id]) as { attempts: number } | null
     )?.attempts;
+    const prev = was.get(r.id);
     emit(db, r.id, st === "queued" ? "requeued" : "dead", {
       reason: "lease expired",
       attempt: attempt === undefined ? null : attempt,
+      owner: prev === undefined ? null : prev.owner,
+      keeper: prev === undefined ? false : prev.keeper,
     });
   }
   db.exec("DELETE FROM concurrency_slots WHERE job_id IN (SELECT id FROM jobs WHERE status<>'running')");

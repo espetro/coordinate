@@ -118,6 +118,15 @@ Gaps and lessons:
 4. Build the host, with adoption in the daemon before the first reap. Bench scenarios from the readoption design.
 5. Ship the host as its own versioned artifact. Only then describe hot upgrades in the docs.
 
+## Verifying interruption accounting later
+
+Not shipped: charging no attempt for a daemon-caused interruption, and a draining stop. The model is built so the change is small and checkable when it comes.
+
+- Every interruption is already one event. The reaper writes `requeued` or `dead` with `reason: "lease expired"`, the previous `owner`, the `attempt` and `keeper` (whether the attempt had a run directory, so the keeper lane or the direct lane). `test_acp_kill9_daemon_restarts_same_session` asserts the shape.
+- The rule to add is a single place: `reap` in `src/queue.ts` decides the next status from `attempts<max_attempts`. Charging nothing means that statement uses the attempts minus the interruptions of the attempt, where an interruption is a lease expiry whose previous owner was a daemon (the event above) and not a failure of the job itself.
+- The check is a scenario, not new machinery: kill the daemon (direct lane) or the keeper and the daemon (keeper lane) under a job with `--max-attempts 1`. Today the job ends `dead`. After the change it must end `done` with the interruption counted apart. The bench scenario `orchestrator-kill` from the readoption design can run the same case against the compiled binary.
+- A draining stop is checkable the same way: stop the daemon with SIGTERM while a direct-lane job runs and assert that the job is finished or handed off before exit. In the keeper lane the 10 minute lease extension (`HANDOFF_S`) already plays that part.
+
 ## Sources
 
 - https://github.com/containers/conmon
