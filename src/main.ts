@@ -215,7 +215,7 @@ function runAtSecs(flagValue: string | null): number | null {
   if (t === "") {
     fail("enqueue --run-at: empty value");
   }
-  if (/^[0-9]+(\.[0-9]+)?[smh]?$/.test(t)) {
+  if (/^[0-9]+(\.[0-9]+)?[smhd]?$/.test(t)) {
     // a bare number is seconds, like --max-runtime; a suffix picks the unit
     const secs = parseDurationSecs(t);
     if (secs === null) {

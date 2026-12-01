@@ -91,13 +91,83 @@ test("message to a parked job wakes it (wake carries data)", async () => {
   assert.equal(msgs.length, 1, "the wake payload is in the inbox");
 });
 
-test("messages to dead owners are dead-lettered, not dropped", async () => {
+test("messages to dead owners are dead-lettered after the grace period, not dropped", async () => {
   const { q } = await freshDb();
   const db = q.connect();
   q.sendMessage(db, "pid:4194303", "message", { text: "anyone?" }, null, null, null);
   q.reapMailbox(db);
-  const row = q.qOne(db, "SELECT state FROM mailbox WHERE owner_id=?", ["pid:4194303"]);
-  assert.equal(row.state, "dead");
+  const state = () => q.qOne(db, "SELECT state FROM mailbox WHERE owner_id=?", ["pid:4194303"]).state;
+  assert.equal(state(), "pending", "an owner that is not there yet keeps its mail");
+  q.qRun(db, "UPDATE mailbox SET expires_at=?", [Date.now() / 1000 - 1]);
+  q.reapMailbox(db);
+  assert.equal(state(), "dead");
+});
+
+test("mail sent before the job parks wakes it", async () => {
+  const { q } = await freshDb();
+  const db = q.connect();
+  const jid = q.enqueue(db, { cmd: ["true"], cwd: null });
+  q.claim(db, "o:1");
+  q.sendMessage(db, "job:" + jid, "signal", { v: 1 }, null, null, null);
+  assert.equal(q.getJob(db, jid).status, "running", "a running job is not interrupted");
+  q.waitOn(db, jid, "some-event");
+  assert.equal(q.getJob(db, jid).status, "queued");
+  const kinds = q.qAll(db, "SELECT kind FROM events WHERE job_id=?", [jid]).map((r) => r.kind);
+  assert.deepEqual(kinds.slice(-2), ["parked", "woken"]);
+});
+
+test("one message wakes a job once, so ignoring the inbox cannot loop", async () => {
+  const { q } = await freshDb();
+  const db = q.connect();
+  const jid = q.enqueue(db, { cmd: ["true"], cwd: null });
+  q.sendMessage(db, "job:" + jid, "signal", {}, null, null, null);
+  q.claim(db, "o:1");
+  q.waitOn(db, jid, "e");
+  assert.equal(q.getJob(db, jid).status, "queued");
+  q.claim(db, "o:1");
+  q.waitOn(db, jid, "e");
+  q.wakeDueMail(db);
+  assert.equal(q.getJob(db, jid).status, "waiting", "the unread message does not wake it again");
+});
+
+test("an alarm wakes the parked job when it is due, not when it is sent", async () => {
+  const { q } = await freshDb();
+  const db = q.connect();
+  const jid = q.enqueue(db, { cmd: ["true"], cwd: null });
+  q.claim(db, "o:1");
+  q.waitOn(db, jid, "e");
+  q.sendMessage(db, "job:" + jid, "alarm", {}, null, null, Date.now() / 1000 + 3600);
+  q.wakeDueMail(db);
+  assert.equal(q.getJob(db, jid).status, "waiting");
+  q.qRun(db, "UPDATE mailbox SET deliver_at=?", [Date.now() / 1000 - 1]);
+  q.wakeDueMail(db);
+  assert.equal(q.getJob(db, jid).status, "queued");
+});
+
+test("a woken job is not claimed while its old process is still held", async () => {
+  const { q } = await freshDb();
+  const db = q.connect();
+  const jid = q.enqueue(db, { cmd: ["true"], cwd: null });
+  q.claim(db, "o:1");
+  q.sendMessage(db, "job:" + jid, "signal", {}, null, null, null);
+  q.waitOn(db, jid, "e");
+  assert.equal(q.claim(db, "o:1", [jid]), null);
+  assert.equal(q.claim(db, "o:1", []).jid, jid);
+});
+
+test("a database from before the receipt columns is migrated in place", async () => {
+  const { q } = await freshDb();
+  const old = q.connect();
+  for (const col of ["expires_at", "woke_at", "acked_at"]) old.exec("ALTER TABLE mailbox DROP COLUMN " + col);
+  q.qRun(old, "INSERT INTO mailbox(owner_id,payload,deliver_at,created_at) VALUES('agent:ghost','{}',0,?)", [Date.now() / 1000]);
+  old.close();
+  const db = q.connect();
+  q.reapMailbox(db);
+  const [m] = q.inboxMessages(db, "agent:ghost", false, false);
+  assert.equal(m.expires_at, null);
+  q.qRun(db, "UPDATE mailbox SET created_at=?", [Date.now() / 1000 - q.MAIL_PENDING_TTL_S - 60]);
+  q.reapMailbox(db);
+  assert.equal(q.inboxMessages(db, "agent:ghost", false, false).length, 0);
 });
 
 test("message_sent and woken transitions land in events", async () => {

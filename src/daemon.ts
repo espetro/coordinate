@@ -603,7 +603,14 @@ export async function run(): Promise<void> {
     // without a daemon restart. Lowering never interrupts the jobs already
     // running: the loop simply stops claiming until the count drains.
     while (running.length + runningAcp.length < q.machineCap(db)) {
-      const got = q.claim(db, owner);
+      const held: number[] = [];
+      for (const r of running) {
+        held.push(r.jid);
+      }
+      for (const ra of runningAcp) {
+        held.push(ra.jid);
+      }
+      const got = q.claim(db, owner, held);
       if (got === null) {
         break;
       }

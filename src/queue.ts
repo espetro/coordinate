@@ -206,7 +206,10 @@ export const SCHEMA = [
   state TEXT NOT NULL DEFAULT 'pending'
     CHECK(state IN ('pending','delivered','dead')),
   created_at REAL NOT NULL,
-  delivered_at REAL
+  delivered_at REAL,
+  expires_at REAL,
+  woke_at REAL,
+  acked_at REAL
 )`,
   `CREATE INDEX IF NOT EXISTS idx_mailbox_owner ON mailbox(owner_id, state, deliver_at)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_dedupe ON mailbox(dedupe_key) WHERE dedupe_key IS NOT NULL`,
@@ -438,10 +441,32 @@ export function connect(): Database {  const p = dbPath();
   ];
   for (const [col, typ] of cols) {
     if (have.indexOf(col) === -1) {
-      db.exec(`ALTER TABLE jobs ADD COLUMN ${col} ${typ}`);
+      addColumn(db, "jobs", col, typ);
+    }
+  }
+  const haveMail: string[] = [];
+  for (const r of qAll(db, "PRAGMA table_info(mailbox)", []) as { name: string }[]) {
+    haveMail.push(r.name);
+  }
+  for (const col of ["expires_at", "woke_at", "acked_at"]) {
+    if (haveMail.indexOf(col) === -1) {
+      addColumn(db, "mailbox", col, "REAL");
     }
   }
   return db;
+}
+
+// Additive migration. Another process opening the same database may add the
+// column between the table_info read and the ALTER.
+function addColumn(db: Database, table: string, col: string, typ: string): void {
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${typ}`);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/duplicate column/i.test(msg)) {
+      throw e;
+    }
+  }
 }
 
 // --- per-job, per-attempt output capture ---
@@ -671,7 +696,10 @@ function qUsedCost(db: Database, key: string): number {
   return row === null ? 0 : row.c;
 }
 
-export function claim(db: Database, owner: string): Parsed | null {
+// `busy` lists jobs the caller still holds a process for. A job that parked and
+// was woken before its old process exited is not claimed again until it has,
+// so the old exit can never settle the new attempt.
+export function claim(db: Database, owner: string, busy: number[] = []): Parsed | null {
   const now = Date.now() / 1000;
   using _tx = writeTx(db);
   db.exec("DELETE FROM concurrency_slots WHERE lease_expires_at < " + now);
@@ -698,6 +726,9 @@ export function claim(db: Database, owner: string): Parsed | null {
   const rows = qAll(db, sql, binds) as { id: number; payload: string; kind: string }[];
   for (const row of rows) {
     const jid = row.id;
+    if (busy.indexOf(jid) !== -1) {
+      continue;
+    }
     const payload = JSON.parse(row.payload) as Payload;
     const keys = slotKeys(payload);
     let blocked = false;
@@ -883,6 +914,8 @@ export function waitOn(db: Database, jid: number, event: string): boolean {
   qRun(db, "DELETE FROM leases WHERE owner_id=?", ["job:" + jid]);
   if (cur.changes > 0) {
     emit(db, jid, "parked", { waiting_on: event });
+    // mail that arrived before the park must not leave the job asleep
+    wakeForMail(db, jid);
   }
   return cur.changes > 0;
 }
@@ -1237,6 +1270,7 @@ export function maintainLeases(db: Database, keys: string[]): void {
     drainWaits(db, k);
     wakeParkedJobs(db, k);
   }
+  wakeDueMail(db);
   reapMailbox(db);
 }
 
@@ -1318,10 +1352,10 @@ export function listWaits(db: Database): Wait[] {
 }
 
 // --- mailbox: durable messages addressed to entities ---
-// deliver_at in the future is an alarm; dedupe_key makes re-sends idempotent;
-// a message to a parked job wakes it, so the wake carries data instead of the
-// pre-park signal being lost (the pre-mailbox release() only matched rows
-// already waiting).
+// deliver_at in the future is an alarm; dedupe_key makes re-sends idempotent.
+// A due message wakes its parked job whether it was sent before or after the
+// park. Each message wakes at most once, so a job that never reads its inbox
+// cannot loop between park and wake.
 
 export interface MailMessage {
   id: number;
@@ -1334,7 +1368,14 @@ export interface MailMessage {
   state: string;
   created_at: number;
   delivered_at: number | null;
+  expires_at: number | null;
+  woke_at: number | null;
+  acked_at: number | null;
 }
+
+// Pending mail for an owner that does not exist (yet) is kept this long past its
+// delivery time before it is dead-lettered.
+export const MAIL_PENDING_TTL_S = 24 * 3600;
 
 // Delivered messages are garbage-collected after this many seconds (bounded
 // storage: the queue is state with a TTL, not an archive).
@@ -1351,27 +1392,53 @@ export function sendMessage(
   deliverAt: number | null,
 ): number | null {
   const now = Date.now() / 1000;
+  const due = deliverAt === null ? now : deliverAt;
+  using _tx = writeTx(db);
   const r = qRun(
     db,
-    "INSERT OR IGNORE INTO mailbox(owner_id,kind,payload,sender,dedupe_key,deliver_at,created_at) VALUES(?,?,?,?,?,?,?)",
-    [owner, kind, JSON.stringify(payload), sender, dedupeKey, deliverAt === null ? now : deliverAt, now],
+    "INSERT OR IGNORE INTO mailbox(owner_id,kind,payload,sender,dedupe_key,deliver_at,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+    [owner, kind, JSON.stringify(payload), sender, dedupeKey, due, now, Math.max(now, due) + MAIL_PENDING_TTL_S],
   );
   if (r.changes === 0) {
     return null;
   }
   const id = Number(r.lastInsertRowid);
   emit(db, null, "message_sent", { message_id: id, owner, kind, sender });
-  // Wake carries data: a parked recipient job is requeued so it can read its
-  // inbox on resume. Running and queued jobs are not interrupted; they read
-  // the mailbox at their own boundary.
+  // Running and queued jobs are not interrupted; they read the mailbox at their
+  // own boundary.
   if (owner.startsWith("job:")) {
-    const jid = Number(owner.slice(4));
-    const cur = qRun(db, "UPDATE jobs SET status='queued', waiting_on=NULL WHERE id=? AND status='waiting'", [jid]);
-    if (cur.changes > 0) {
-      emit(db, jid, "woken", { message_id: id });
-    }
+    wakeForMail(db, Number(owner.slice(4)));
   }
   return id;
+}
+
+// Requeue a parked job that has due mail it has not been woken for.
+function wakeForMail(db: Database, jid: number): void {
+  const now = Date.now() / 1000;
+  const owner = "job:" + String(jid);
+  const unseen = "owner_id=? AND state='pending' AND deliver_at<=? AND woke_at IS NULL";
+  const first = qOne(db, "SELECT id FROM mailbox WHERE " + unseen + " ORDER BY id LIMIT 1", [owner, now]) as IdRow | null;
+  if (first === null) {
+    return;
+  }
+  const cur = qRun(db, "UPDATE jobs SET status='queued', waiting_on=NULL WHERE id=? AND status='waiting'", [jid]);
+  if (cur.changes > 0) {
+    qRun(db, "UPDATE mailbox SET woke_at=? WHERE " + unseen, [now, owner, now]);
+    emit(db, jid, "woken", { message_id: first.id });
+  }
+}
+
+// Alarms: a message sent for later wakes its parked job once it is due.
+export function wakeDueMail(db: Database): void {
+  const rows = qAll(
+    db,
+    "SELECT id FROM jobs WHERE status='waiting' AND EXISTS (SELECT 1 FROM mailbox WHERE owner_id='job:' || jobs.id " +
+      "AND state='pending' AND deliver_at<=? AND woke_at IS NULL)",
+    [Date.now() / 1000],
+  ) as IdRow[];
+  for (const r of rows) {
+    wakeForMail(db, r.id);
+  }
 }
 
 // Visible messages for an owner: pending and due. mark=true transitions them
@@ -1397,13 +1464,16 @@ export function inboxMessages(db: Database, owner: string, mark: boolean, includ
   return rows;
 }
 
-// Dead-letter pending messages whose owner is gone, and GC delivered rows past
-// the TTL. Called from the same maintenance cadence as lease reaping.
+// Dead-letter expired pending messages whose owner is gone, and GC delivered
+// rows past the TTL. Called from the same maintenance cadence as lease reaping.
 export function reapMailbox(db: Database): void {
-  const owners = qAll(db, "SELECT DISTINCT owner_id AS o FROM mailbox WHERE state='pending'", []) as { o: string }[];
+  const now = Date.now() / 1000;
+  // rows written before expires_at existed expire one TTL after creation
+  const expired = "state='pending' AND COALESCE(expires_at, created_at + " + String(MAIL_PENDING_TTL_S) + ")<?";
+  const owners = qAll(db, "SELECT DISTINCT owner_id AS o FROM mailbox WHERE " + expired, [now]) as { o: string }[];
   for (const r of owners) {
     if (!ownerIsAlive(db, r.o)) {
-      const cur = qRun(db, "UPDATE mailbox SET state='dead' WHERE owner_id=? AND state='pending'", [r.o]);
+      const cur = qRun(db, "UPDATE mailbox SET state='dead' WHERE owner_id=? AND " + expired, [r.o, now]);
       if (cur.changes > 0) {
         emit(db, null, "message_dead", { owner: r.o, count: cur.changes });
       }
