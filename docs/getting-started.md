@@ -24,19 +24,23 @@ Windows support is best effort:
 irm https://raw.githubusercontent.com/espetro/coordinate/main/install.ps1 | iex
 ```
 
+## Set up
+
+Ask what is left to wire up. This changes nothing.
+
+```sh
+coordinate setup
+```
+
 ## Start the daemon
 
-The daemon runs the jobs. Start one on each machine that should do work.
+The daemon runs the jobs. Start one on each machine that should do work. On macOS and Linux, install it as a service that starts at login:
 
 ```sh
-coordinate daemon &
+coordinate setup --service
 ```
 
-On macOS and Linux, you can install it as a service that starts at login instead:
-
-```sh
-coordinate service install
-```
+Or run `coordinate daemon` in a terminal and leave it open.
 
 ## Run your first job
 
@@ -55,6 +59,19 @@ coordinate jobs --json   # canonical v1 machine records, one JSON object per lin
 coordinate stats         # counts per state
 coordinate events --follow
 ```
+
+## Run an agent
+
+If a supported coding agent is installed, queue one turn and read the reply:
+
+```sh
+coordinate acp list
+coordinate enqueue --acp devin --cwd . --prompt "describe this repository" --follow
+```
+
+Use a name that `acp list` shows as installed. Later, `coordinate metrics` shows how much work went through the queue.
+
+Finished jobs, events and logs are deleted after 30 days. To keep them, set `ttl = "off"` under `[retention]` in `config.toml`.
 
 Next, [set up your coding agents](agents.md).
 

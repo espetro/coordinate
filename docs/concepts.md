@@ -45,6 +45,8 @@ coordinate enqueue --wait-on deploy-ready -- ./smoke-test.sh
 coordinate release deploy-ready
 ```
 
+A message to a job's owner id, `job:<id>`, also wakes it. If the message arrives before the job parks, the job is queued again as soon as it parks. See [Messages](cli.md#messages).
+
 ## Crashes and retries
 
 Queued and parked jobs stay in the database through a crash or reboot.
@@ -57,4 +59,8 @@ A job that exits with a non-zero code becomes `failed` and isn't retried automat
 
 ## Events
 
-Every state change is added to an event log. `events --follow` streams it, `events --since <id>` replays it, and `forward --exec <command>` runs a command for each event with the event as JSON on stdin.
+Every state change is added to an event log. `events --follow` streams it, `events --since <id>` replays it, and `forward --exec <command>` runs a command for each event with the event as JSON on stdin. `metrics` summarizes the log and the job rows over a window.
+
+## Retention
+
+coordinate keeps history for a limited time. By default, a finished job and its events and log files are deleted 30 days after its last event. Queued, running and parked jobs are kept. Change the period or turn it off under `[retention]` in `config.toml`. See [Retention](cli.md#retention).

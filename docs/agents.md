@@ -6,7 +6,25 @@ image: https://coordinated.pages.dev/docs/assets/social.png
 
 # Using coordinate with coding agents
 
-coordinate can only limit work that goes through it. Start with the skill and a rule, then add the guard or seats for the tools you use.
+coordinate can only limit work that goes through it. See what is wired up on this machine, preview the changes, then apply them:
+
+```sh
+coordinate setup
+coordinate setup --all --dry-run
+coordinate setup --all
+```
+
+`setup --all` installs the service, the guard hook and the T3 Code seats. Each also has its own flag. The skill and rule below are manual steps.
+
+## Delegate through the queue
+
+An agent hands work to another agent with one command, and gets the reply and the result back:
+
+```sh
+coordinate enqueue --acp devin --cwd . --prompt "fix the failing test" --max-runtime 30m --follow
+```
+
+`coordinate acp list` shows the agent names. The queued agent's tool requests are refused unless the job has `--permission allow`, so grant that only for work it may do unattended. Without `--follow` the command prints the job id, and `coordinate wait <id>` picks it up later. See [ACP agent sessions](cli.md#acp-agent-sessions).
 
 ## Teach your agents
 
@@ -22,22 +40,26 @@ Agents can still ignore instructions. The guard and seats add checks outside the
 `coordinate-guard` is a `PreToolUse` hook for Claude Code and Devin. It blocks the shell commands it recognizes as starting an agent outside a coordinate job. It can miss some commands, and it doesn't see sessions that start without a shell command. Use `coordinate audit` to find those.
 
 ```sh
-coordinate-guard-install --dry-run
-coordinate-guard-install --mode warn
+coordinate setup --guard --guard-mode warn --dry-run
+coordinate setup --guard --guard-mode warn
 ```
 
-`--mode warn` adds a note without blocking. To switch to blocking, run `coordinate-guard-install --uninstall`, then `coordinate-guard-install`.
+`warn` adds a note without blocking. To switch to blocking, run `coordinate-guard-install --uninstall`, then `coordinate setup --guard`. A block message tells the agent which `coordinate enqueue` command to use. The installer copies each config to `<file>.coordinate.bak` before it changes it.
 
 ## Give T3 Code sessions a seat
 
-A seat reserves part of the machine's capacity for an interactive session. `coordinate-seat-install` adds seats to the T3 Code providers it supports:
+A seat reserves part of the machine's capacity for an interactive session. Add seats to the T3 Code providers coordinate supports:
 
 ```sh
-coordinate-seat-install --dry-run
-coordinate-seat-install
+coordinate setup --seats --dry-run
+coordinate setup --seats
 ```
 
-Sessions that are already running get a seat the next time they start. You can also wrap a session yourself with `coordinate run`. See [Sessions, seats and drift](cli.md#sessions-seats-and-drift).
+`coordinate-seat-install --uninstall` restores the original launch commands. Sessions that are already running get a seat the next time they start. You can also wrap a session yourself with `coordinate run`. See [Sessions, seats and drift](cli.md#sessions-seats-and-drift).
+
+## Check how much goes through coordinate
+
+`coordinate metrics` reports the jobs, seats, agent sessions and drift of the last 7 days. `coordinate metrics --json` is the form for agents. See [Metrics](cli.md#metrics).
 
 ## Check for drift
 
@@ -60,7 +82,7 @@ The daemon sets these variables for every job it starts.
 
 The first four also have `FLEET_*` equivalents.
 
-A job can read its own row with `coordinate status --self` and the queue with `coordinate stats`.
+A job can read its own row with `coordinate status --self`, the queue with `coordinate stats` and its messages with `coordinate inbox --self`.
 
 ## Handle retries
 

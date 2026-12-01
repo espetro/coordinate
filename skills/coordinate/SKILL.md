@@ -13,6 +13,7 @@ Durable local job queue: a job is one SQLite row plus a process the daemon spawn
 - Jobs that must survive a reboot or an agent crash: queue state is SQLite (WAL), leases are reaped, attempts retry.
 - Concurrency caps: `--slot` names a scarce resource (machine, repo, tool class); the daemon claims at most the configured count per slot.
 - Ordering: `--wait-on <event>` parks a job until `release <event>` frees it. Finishing a job releases only its `tool:` slot waiters, so a `--wait-on` job always needs an explicit `release`; it is never woken because another job finished.
+- Delegation to another agent: `coordinate enqueue --acp <agent> --cwd . --prompt '<task>' --follow`.
 - Visibility without babysitting: `coordinate events --follow` streams transitions; `coordinate forward --exec '<cmd>'` pipes them into any external tool.
 
 ## Install
@@ -27,6 +28,12 @@ Binary lands in `~/.local/bin/coordinate`. Per-device DB defaults to `$XDG_STATE
 ## Core verbs
 
 ```
+coordinate setup [--all|--service|--guard|--seats] [--dry-run]  # no flags: report what is wired up
+coordinate wait JOB_ID [--timeout 30m]  # print output until the job ends; 0 done, 1 not done, 124 timeout
+coordinate acp list / acp check AGENT  # agents --acp accepts, and a handshake test
+coordinate metrics [--since 24h|7d|all] [--json]  # how much work went through the queue
+coordinate prune [--older-than 30d] [--dry-run] [--vacuum]  # delete finished history now
+coordinate send OWNER MESSAGE [--at 15m] / inbox [OWNER] [--peek] / inbox --ack ID
 coordinate enqueue [--cwd DIR] [--repo KEY] [--priority N] [--slot NAME]
                    [--wait-on EVENT] [--max-attempts N] [--max-runtime 90s]
                    [--run-at 15m] [--shell] -- <cmd...>
@@ -53,6 +60,7 @@ coordinate lease release GRANT_ID / lease refresh GRANT_ID / lease cancel WAIT_I
 coordinate lease list / lease waits   # live state as NDJSON
 ```
 
+- `enqueue --follow` waits for the job: output on stdout, exit 0 only when it is `done`.
 - `enqueue --shell` takes ONE quoted string run through the platform shell (`/bin/sh`, `cmd.exe` on Windows); without it args are exec'd directly.
 - Higher `--priority` claims first, then the older job. Without aging a high-priority backlog can starve low priorities; `config.toml` `[scheduler] aging = "linear"` (off by default) boosts waiting jobs up to `aging_ceiling`. `--run-at 15m` or `--run-at 2026-11-23T18:00:00Z` holds a job until that time (it does not raise its priority). `--repo` serializes jobs touching the same repo; an empty `--repo ""` skips the repo key, and the default key is the working directory.
 - `forward` calls `--exec '<cmd>'` once per event: event JSON on stdin, `{message}` in the command substituted with a one-line summary. Cursor file under `$XDG_STATE_HOME/coordinate/forward-cursor` makes restarts resume without replaying.
@@ -62,6 +70,12 @@ coordinate lease list / lease waits   # live state as NDJSON
 - `coordinate tui` is the human triage screen (arrows move, `/` filters, `s` sort, `f` state, enter details, `x` cancel, `R` retry, `e` release, `q` quit). It needs a terminal and refuses a pipe. Agents should not scrape it: the machine surfaces above are the contract.
 - Daemon claims `cmd` and `acp` jobs, heartbeats leases and reaps dead owners. Only an expired lease is retried, up to `--max-attempts`, then the job is `dead`. A job that exits non-zero goes to `failed` and stays there until `dead retry` revives it.
 - The concurrency caps are runtime-adjustable: `coordinate cap set --machine-cap N` writes the value into the queue DB and the daemon re-reads it on every claim, so raising the cap starts queued jobs with no daemon restart, and lowering it never interrupts running jobs (claims pause until the count drains). `--force` accepts a decrease below the current running count.
+
+## Messages and retention
+
+A job's owner id is `job:<id>`. Inside a job, `coordinate inbox` reads its own mail; acknowledge a message you acted on with `inbox --ack ID`. Mail to a parked job queues it again, and a job that starts with unread mail is told so in its prompt (ACP) or stderr log (cmd).
+
+Finished jobs, events and logs are deleted 30 days after their last event (`[retention] ttl`, `"off"` to keep them). Copy anything you need for longer.
 
 ## Restarts
 
@@ -112,7 +126,12 @@ A seat is a lease on the device budget (`machine:<name>`), so seats and queued j
 
 ## ACP agent sessions
 
-`enqueue --acp <agent> --cwd <dir> --prompt <text>` enqueues an ACP agent-session job: the daemon spawns the agent, speaks Agent Client Protocol over its stdio, and drives one turn. The `sessionId` is persisted into the job payload as soon as it exists, so a daemon that dies mid-turn and restarts resumes the SAME session via `session/load` instead of starting over. Pass the agent registry with `--registry FILE` (JSON `{"<name>": {"command": ..., "args": [...]}}`); the default path, `bench/agents.stub.json` under the daemon's cwd, is not shipped. `COORDINATE_ACP_CMD` replaces the registry's command line for every `--acp` job, but the registry must still load and list the agent.
+`enqueue --acp <agent> --cwd <dir> --prompt <text>` queues one turn of a coding agent over the Agent Client Protocol. Built-in names are `claude` and `codex` (through their ACP adapter packages), `cursor`, `devin`, `kimi`, `maki` and `opencode`; check `coordinate acp list` for what is installed. Add others in `agents.json` next to `config.toml`, or pass `--registry FILE` to use only that file.
+
+- The reply and one line per tool call land in the job's stdout log; `--follow` or `wait` prints them.
+- Tool permission requests are refused unless the job has `--permission allow` (or `[acp] permission = "allow"`). The outcome says how many were refused. Grant it only for work the agent may do unattended.
+- A turn can run for up to an hour; set `--max-runtime` for less.
+- The `sessionId` is saved in the job payload as soon as it exists, so a retried attempt resumes the same session with `session/load`.
 
 ## Verified platforms
 

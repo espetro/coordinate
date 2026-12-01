@@ -64,12 +64,23 @@ The human table printed by `coordinate jobs` without `--json` is **not the machi
 | `dead`, `requeued` | `reason` (e.g. `"lease expired"`, `"dead retry"`), `attempt` when known |
 | `parked` | `waiting_on` (the event id the job waits for) |
 | `released` | `event` (the released event id) |
+| `woken` | `message_id` (the message that queued the parked job again) |
+| `acp_session` | `agent`, `session`, `resumed` |
+| `permission` | `decision` (`allowed`, `rejected` or `cancelled`), `title` (the agent's tool call title, cut to 120 characters) |
+| `message_sent` | `message_id`, `owner`, `kind`, `sender` |
+| `message_acked` | `message_id`, `owner`, `by` |
+| `message_dead` | `owner`, `count` |
+| `inbox_read_foreign` | `owner`, `reader`, `consumed` |
+| `run_started` | `grant_id`, `key`, `cost`, `label`, `cmd` (the program name without arguments) |
+| `run_ended` | `grant_id`, `key`, `duration_s`, `exit_code` |
+| `run_refused` | `key`, `cost`, `label`, `cmd`, `reason` (`ungrantable`, `full`, `timeout` or `cancelled`) |
+| `pruned` | `counts` (the same counts `prune` prints) |
 
 Events carry no raw prompts and no raw job output.
 
 ## Log record
 
-The daemon captures each cmd attempt's stdout and stderr into files under the coordinate state directory and records the paths in the `job_logs` table (`job_id`, `attempt`, `stdout_path`, `stderr_path`, `created_at`). ACP jobs capture stderr only: their stdout carries the protocol stream.
+The daemon captures each cmd attempt's stdout and stderr into files under the coordinate state directory and records the paths in the `job_logs` table (`job_id`, `attempt`, `stdout_path`, `stderr_path`, `created_at`). For an ACP job the stdout file holds the agent's reply and one line per tool call.
 
 `coordinate logs ID --json` emits one record for each selected attempt. Without `--attempt` the newest attempt is selected; `--attempt N` selects that attempt:
 
@@ -116,6 +127,41 @@ The record contains paths and sizes without the output. A terminal event's `data
 | `running`, `queued`, `waiting`, `done`, `failed`, `dead`, `timed_out`, `total` | number | The job counts |
 | `oldest_queued_age_s` | number or null | Age of the oldest queued job |
 | `slots` | object array | `{key, cost, limit}` per held slot |
+
+## Metrics record
+
+`coordinate metrics --json` emits one object for the requested window:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `v` | number | Schema version, `1` |
+| `window_s` | number or null | Window length in seconds, null for `--since all` |
+| `from`, `to` | number or null | Window bounds, epoch seconds |
+| `history_from` | number or null | Oldest event still stored |
+| `now` | object | `{daemon_pid, running, queued, waiting, machine_cap, machine_used, seats_active}` |
+| `jobs` | object | `{enqueued, done, failed, timed_out, dead, cancelled, success_rate, requeued, parked, woken, by_kind}`. `success_rate` is between 0 and 1, or null when nothing finished |
+| `run_time`, `queue_wait` | object | `{count, total_s, p50_s, p95_s}`; the percentiles are null without samples. `queue_wait` covers first starts |
+| `seats` | object | `{started, refused, held_s}` for `run` grants on `machine:` keys |
+| `tool_runs` | object | The same fields for `run` grants on other keys |
+| `acp` | object | `{sessions, resumed, permissions_allowed, permissions_rejected, agents}` |
+| `messages` | object | `{sent, acked, foreign_reads}` |
+| `tools` | object array | `{name, count}` per tool class of the heavy-tool jobs the daemon started |
+| `drift` | object | `{reports, latest_unseated}` from `session_drift` events |
+| `repos` | object array | `{name, count}` for the five busiest repo keys |
+
+`by_kind` and `agents` are `{name, count}` arrays.
+
+## Setup report
+
+`coordinate setup --json` emits `{v, daemon_pid, components, next}`. Each component is `{name, ok, ready, detail, fix}`: `ok` is false only when something is broken, `ready` says whether the piece is wired up and `fix` is a command or null. The names are `service`, `agents`, `guard`, `seats` and `retention`. `next` is an array of suggested commands.
+
+## ACP records
+
+`coordinate acp list --json` emits one `{v, name, command, args, source, installed, path}` per agent, where `source` is `builtin` or `file`. `coordinate acp check <agent>` emits one `{v, agent, ok, command, protocolVersion, loadSession, error}`.
+
+## Prune record
+
+`coordinate prune` emits one object: `{v, dry_run, older_than_s, jobs, events, log_files, messages, waits, spawn_audit}`. The last six are counts of what was deleted, or would be with `--dry-run`.
 
 ## Query semantics
 
