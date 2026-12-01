@@ -2,6 +2,8 @@
 
 Date: 2026-11-28. Host: kinosmac (macOS arm64, laptop), T3 Code 0.1.10, coordinate 0.2.0 installed. Evidence tags: M = measured or read on this host today, R = read in a primary source, C = claim or inference. Trigger: an orchestrator dispatched two 2.5-3 h `delegate_task` runs outside `coordinate enqueue` and defended it with the transport table in `~/rules/delegation.md`. Extends [enforcement.md](../enforcement.md) and [t3-admission-plan.md](../t3-admission-plan.md); bypass analysis for tool caps already lives in [toolcaps-research.md](../toolcaps-research.md).
 
+**Correction (2026-11-30): treat the session count as a lower bound of 11.** The count of 16 direct children was measured, but the saved process list behind the breakdown was filtered and cut off at 25 lines. It shows 11 sessions that are direct children of `t3 serve`: 5 `devin acp`, 4 `claude` and 2 `maki acp`. The bridges and shell helpers are children of those sessions, so they are not among the 16, and the figures of "about 12" sessions and 6 `devin acp` below cannot be confirmed from that output. The conclusions do not depend on the exact number.
+
 ## TL;DR
 
 - The queue is not the device's admission control today. At 14:50 the queue reported 0 running against cap 6 while `t3 serve` (pid 73502) had 16 direct children, about 12 of them resident agent sessions, totalling 1.33 GB direct-child RSS plus bridges (M).
