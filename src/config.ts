@@ -533,7 +533,7 @@ export function toolClasses(): Record<string, ToolClassSpec> {
 // Returns null for a malformed duration (the caller decides the message).
 export function parseDurationSecs(text: string): number | null {
   const t = String(text).trim().toLowerCase();
-  const mult: Record<string, number> = { s: 1.0, m: 60.0, h: 3600.0 };
+  const mult: Record<string, number> = { s: 1.0, m: 60.0, h: 3600.0, d: 86400.0 };
   const last = t.slice(-1);
   if (mult[last] !== undefined) {
     const head = t.slice(0, -1);
@@ -587,6 +587,24 @@ export function observabilityFull(): boolean {
   return observabilityMode() === "full";
 }
 
+// [acp] permission from config.toml: what an ACP job answers when its agent
+// asks to run a tool, unless the job was enqueued with --permission.
+export function acpPermission(): string {
+  const cf = readConfig();
+  if (cf === null) {
+    return "reject";
+  }
+  const acp = section(cf, "acp");
+  const raw = acp["permission"];
+  if (raw === undefined || raw === null) {
+    return "reject";
+  }
+  if (raw !== "reject" && raw !== "allow") {
+    throw new ConfigError(cf.file, lineOf(cf, "acp.permission"), "acp.permission must be \"reject\" or \"allow\", got " + JSON.stringify(raw));
+  }
+  return raw;
+}
+
 // [defaults] max_runtime from config.toml, so no job is unbounded unless capped at 0.
 export function defaultMaxRuntimeS(): number {
   const cf = readConfig();
@@ -626,6 +644,7 @@ export function validateConfig(): void {
   defaultMaxRuntimeS();
   agingConfig();
   observabilityMode();
+  acpPermission();
 }
 
 // [scheduler] aging configuration: priority aging for the claim order.

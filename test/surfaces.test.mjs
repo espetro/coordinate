@@ -23,6 +23,9 @@ function rig() {
   env["COORDINATE_MACHINE"] = "surfaces";
   env["XDG_STATE_HOME"] = path.join(dir, "state");
   env["XDG_CONFIG_HOME"] = path.join(dir, "conf");
+  // `--acp stub` below needs the name to resolve at enqueue time
+  fs.mkdirSync(path.join(dir, "conf", "coordinate"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "conf", "coordinate", "agents.json"), JSON.stringify({ stub: { command: "true" } }));
   return { dir, env };
 }
 

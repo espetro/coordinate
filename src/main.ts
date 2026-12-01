@@ -7,9 +7,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { env } from "./env.ts";
 import * as q from "./queue.ts";
+import type { Database } from "@cutils/sqlite";
 import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, type JobQuery, type SortKey } from "./readmodel.ts";
 import { renderJobsTable } from "./format-table.ts";
-import { ConfigError, defaultMaxRuntimeS, observabilityMode, parseDurationSecs, validateConfig as cfgValidate } from "./config.ts";
+import { listAgents, missingCommand, resolveAgentCommand } from "./agents.ts";
+import { daemonWarning, waitForJob } from "./wait.ts";
+import { ConfigError, acpPermission, defaultMaxRuntimeS, observabilityMode, parseDurationSecs, validateConfig as cfgValidate } from "./config.ts";
 
 function cfgMode(): string {
   try {
@@ -22,14 +25,16 @@ function cfgMode(): string {
 function usage(): string {
   return (
     "usage: coordinate <verb> [args]\n" +
-    "verbs: enqueue, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
+    "verbs: enqueue, wait <id>, acp list|check, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
     "audit [--json] [--drift-only] classifies resident agent sessions as queued, seated, parked, unseated-t3 or ad-hoc; report-only\n" +
     "jobs [--status a,b] [--kind a,b] [--search TEXT] [--sort id|created|priority|status|runtime] [--asc|--desc] [--limit N] [--json] [--watch] prints a human table; --json emits one v1 job JSON object per line (see docs/machine-schema.md)\n" +
     "logs <id> prints the newest captured stdout and stderr; --attempt N reads that attempt, --json emits paths and byte counts, --follow tails new output\n" +
     "why <id> explains the job's live state: blockers, next step, log pointers (--json for the machine record)\n" +
     "health prints a fixed queue summary; --json emits the one-object v1 machine record\n" +
     "tui runs the interactive triage screen (needs a TTY on stdout); hooks come from [tui] in config.toml\n" +
-    "enqueue --acp <agent> --cwd <dir> --prompt <text> enqueues an acp job for the agent (registry via --registry)\n" +
+    "enqueue --acp <agent> --cwd <dir> --prompt <text> queues an agent session; --permission allow|reject answers the agent's tool requests (default reject), --registry FILE replaces the agent list\n" +
+    "wait <id> [--timeout DUR] prints the job's output until it ends; exits 0 when done, 1 otherwise, 124 on timeout\n" +
+    "acp list [--json] shows the agents --acp accepts; acp check <agent> runs the protocol handshake without sending a prompt\n" +
     "enqueue options:\n" +
     "  --cwd DIR           working directory for the job\n" +
     "  --repo KEY          per-repo cap key (default: cwd; an empty value skips the key)\n" +
@@ -42,13 +47,74 @@ function usage(): string {
     "                      until then\n" +
     "  --wait-on EVENT     park the job immediately on this event id\n" +
     "  --slot KEY          extra tool-level slot key (repeatable), e.g. --slot tool:vitest\n" +
-    "  --shell             cmd is ONE string, stored and run verbatim via sh -c\n"
+    "  --shell             cmd is ONE string, stored and run verbatim via sh -c\n" +
+    "  --follow            wait for the job: output on stdout, exit 0 only when it is done\n"
   );
 }
 
 function fail(msg: string): never {
   process.stderr.write(msg + "\n");
   process.exit(1);
+}
+
+// After an enqueue: print the id, or with --follow wait for the job and exit
+// with its result. The id then goes to stderr so stdout is the job's output.
+async function enqueued(db: Database, jid: number, follow: boolean): Promise<void> {
+  if (follow) {
+    process.stderr.write("coordinate: job " + String(jid) + " enqueued\n");
+    process.exit(await waitForJob(db, jid, null));
+  }
+  process.stdout.write(String(jid) + "\n");
+  const warning = daemonWarning(db);
+  if (warning !== null) {
+    process.stderr.write(warning + "\n");
+  }
+}
+
+// `acp list` shows the agents an ACP job can name; `acp check` starts one and
+// runs the protocol handshake, without creating a session or sending a prompt.
+async function acpVerb(rest: string[]): Promise<void> {
+  const sub = rest.length > 0 ? rest[0] : "list";
+  let asJson = false;
+  let registry: string | null = null;
+  const names: string[] = [];
+  for (let i = 1; i < rest.length; i++) {
+    const t = rest[i];
+    if (t === "--json") {
+      asJson = true;
+    } else if (t === "--registry") {
+      i = i + 1;
+      if (i >= rest.length) {
+        fail("acp: --registry needs a file");
+      }
+      registry = rest[i];
+    } else if (t.startsWith("--")) {
+      fail("acp: unknown argument " + t);
+    } else {
+      names.push(t);
+    }
+  }
+  if (sub === "list") {
+    for (const a of listAgents(registry)) {
+      if (asJson) {
+        process.stdout.write(JSON.stringify({ v: 1, name: a.name, command: a.command, args: a.args, source: a.source, installed: a.path !== null, path: a.path }) + "\n");
+      } else {
+        const state = a.path !== null ? "installed" : "missing" + (a.install === "" ? "" : ": " + a.install);
+        process.stdout.write(a.name.padEnd(11) + " " + [a.command].concat(a.args).join(" ").padEnd(27) + " " + state + "\n");
+      }
+    }
+    return;
+  }
+  if (sub === "check") {
+    if (names.length !== 1) {
+      fail("acp check: name one agent (see `coordinate acp list`)");
+    }
+    const { checkAgent } = await import("./acp.ts");
+    const result = await checkAgent(names[0], registry);
+    process.stdout.write(JSON.stringify(result) + "\n");
+    process.exit(result.ok ? 0 : 1);
+  }
+  fail("acp: expected list or check");
 }
 
 // The size of a log file, or 0 when it is gone.
@@ -177,22 +243,24 @@ interface Opts {
   acp: string | null;
   prompt: string | null;
   registry: string | null;
+  permission: string | null;
+  follow: boolean;
 }
 
 function opts(): Opts {
-  return { cwd: null, repo: null, priority: 0, maxAttempts: 3, maxRuntime: null, runAt: null, waitOn: null, shell: false, selfFlag: false, slots: [], acp: null, prompt: null, registry: null };
+  return { cwd: null, repo: null, priority: 0, maxAttempts: 3, maxRuntime: null, runAt: null, waitOn: null, shell: false, selfFlag: false, slots: [], acp: null, prompt: null, registry: null, permission: null, follow: false };
 }
 
 function isEnqueueOption(name: string): boolean {
   return (
     name === "--cwd" || name === "--repo" || name === "--priority" || name === "--max-attempts" ||
     name === "--max-runtime" || name === "--run-at" || name === "--wait-on" || name === "--shell" || name === "--slot" ||
-    name === "--acp" || name === "--prompt" || name === "--registry"
+    name === "--acp" || name === "--prompt" || name === "--registry" || name === "--permission" || name === "--follow"
   );
 }
 
 function optionTakesValue(name: string): boolean {
-  return name !== "--shell";
+  return name !== "--shell" && name !== "--follow";
 }
 
 // argparse type=int parity: a non-integer exits with a clear message, not a stack trace.
@@ -259,8 +327,8 @@ async function main(): Promise<void> {
           first = i;
           break;
         }
-        if (rest[i] === "--shell") {
-          // --shell is a store_true flag; REMAINDER stops at the first positional anyway
+        if (rest[i] === "--shell" || rest[i] === "--follow") {
+          // store_true flags; REMAINDER stops at the first positional anyway
           continue;
         }
         const eq = rest[i].indexOf("=");
@@ -323,6 +391,13 @@ async function main(): Promise<void> {
         o.prompt = need();
       } else if (name === "--registry") {
         o.registry = need();
+      } else if (name === "--permission") {
+        o.permission = need();
+        if (o.permission !== "allow" && o.permission !== "reject") {
+          fail("enqueue --permission: must be allow or reject");
+        }
+      } else if (name === "--follow") {
+        o.follow = true;
       } else {
         fail("enqueue: unknown option " + t);
       }
@@ -336,20 +411,36 @@ async function main(): Promise<void> {
       if (cmd.length > 0) {
         fail("enqueue --acp: no command expected");
       }
+      // resolved here so an unknown agent fails now, not in the daemon later
+      const registry = o.registry === null ? null : path.resolve(o.registry);
+      let argv: string[] = [];
+      try {
+        argv = resolveAgentCommand(o.acp, registry);
+      } catch (e) {
+        fail("enqueue --acp: " + (e instanceof Error ? e.message : String(e)));
+      }
+      const missing = missingCommand(o.acp, argv[0]);
+      if (missing !== null) {
+        process.stderr.write("warning: " + missing + "; the job fails unless the daemon finds it\n");
+      }
       const payload: q.Payload = { cmd: [], cwd: path.resolve(o.cwd), repo: null, slots: null, session: null };
       const r = payload as unknown as Record<string, unknown>;
       r["agent"] = o.acp;
       r["prompt"] = o.prompt;
-      if (o.registry !== null) {
-        r["registry"] = o.registry;
+      if (registry !== null) {
+        r["registry"] = registry;
       }
+      r["permission"] = o.permission === null ? acpPermission() : o.permission;
       const cap = maxRuntimeS(o.maxRuntime);
       const jid = q.enqueue(db, payload, o.priority, o.maxAttempts, runAtSecs(o.runAt), cap > 0 ? cap : null, "acp");
       if (o.waitOn !== null) {
         q.waitOn(db, jid, o.waitOn);
       }
-      process.stdout.write(String(jid) + "\n");
+      await enqueued(db, jid, o.follow);
       return;
+    }
+    if (o.permission !== null) {
+      fail("enqueue --permission: only applies to --acp jobs");
     }
     if (cmd.length === 0) {
       fail("enqueue: no command given");
@@ -369,7 +460,34 @@ async function main(): Promise<void> {
     if (o.waitOn !== null) {
       q.waitOn(db, jid, o.waitOn);
     }
-    process.stdout.write(String(jid) + "\n");
+    await enqueued(db, jid, o.follow);
+  } else if (verb === "wait") {
+    let jidText: string | null = null;
+    let timeoutS: number | null = null;
+    for (let i = 0; i < rest.length; i++) {
+      const t = rest[i];
+      if (t === "--timeout") {
+        i = i + 1;
+        timeoutS = i < rest.length ? parseDurationSecs(rest[i]) : null;
+        if (timeoutS === null) {
+          fail("wait --timeout: expected a duration such as 90s, 15m or 2h");
+        }
+      } else if (t.startsWith("--")) {
+        fail("wait: unknown argument " + t);
+      } else {
+        jidText = t;
+      }
+    }
+    const jid = Number(jidText);
+    if (jidText === null || !Number.isInteger(jid)) {
+      fail("wait: a job id is required");
+    }
+    if (q.getJob(db, jid) === null) {
+      fail("no job " + jidText);
+    }
+    process.exit(await waitForJob(db, jid, timeoutS));
+  } else if (verb === "acp") {
+    await acpVerb(rest);
   } else if (verb === "status") {
     let jidText: string | null = null;
     for (let i = 0; i < rest.length; i++) {

@@ -28,16 +28,18 @@ function pad(s: string, width: number): string {
 // A short human command summary from the decoded payload: the cmd array
 // joined, or the shell string, or the ACP agent, or a placeholder.
 function commandSummary(payload: Record<string, unknown>): string {
+  // ACP payloads carry an empty cmd array, so the agent is checked first
+  const agent = payload["agent"];
+  if (typeof agent === "string" && agent !== "") {
+    const prompt = payload["prompt"];
+    return "acp:" + agent + (typeof prompt === "string" ? " " + prompt.split("\n").join(" ") : "");
+  }
   const cmd = payload["cmd"];
   if (typeof cmd === "string") {
     return cmd;
   }
   if (Array.isArray(cmd)) {
     return (cmd as unknown[]).join(" ");
-  }
-  const agent = payload["agent"];
-  if (typeof agent === "string" && agent !== "") {
-    return "acp:" + agent;
   }
   const raw = payload["_raw"];
   if (typeof raw === "string") {
