@@ -1,6 +1,6 @@
 # Durable restarts: how others keep work alive while the control plane changes
 
-Status: research, nothing built. Written 2026-12-01 for the question "how do we ship a resilient toolkit where daemon restarts and upgrades never interrupt running work".
+Status: options B and A built the same day (one keeper plus the run journal, adoption on daemon start, service handoff fix). Option C (a host per job) is a fallback to assess later and is not built. Not built either: charging no attempt for a daemon-caused interruption and draining on stop (only a 10 minute lease extension exists). Written 2026-12-01 for the question "how do we ship a resilient toolkit where daemon restarts and upgrades never interrupt running work".
 
 Evidence grades: (P) primary source read this session, (S) secondary summary or search snippet, (M) measured on this host, (C) claim or inference. Host for measurements: MacBook Air Mac16,12, macOS 27.2.1 arm64, 2026-12-01.
 

@@ -67,11 +67,14 @@ Install new versions with mise, brew or `install.sh`. coordinate doesn't downloa
 
 A daemon running a compiled binary watches that file. Once a changed file is stable across two checks, the daemon records an `upgrade_detected` event, starts its replacement and exits. Set `COORDINATE_NO_AUTO_UPGRADE=1` to turn this off. `coordinate daemon restart` does the same handoff on demand. Both start the replacement before the old daemon exits.
 
-Restart or upgrade when no jobs are running. Queued and parked jobs aren't affected, but a restart can interrupt running ones:
+Restarting or upgrading the daemon doesn't interrupt running jobs. Jobs run under the keeper, a small process the daemon starts on demand. It holds each job's process and output, so the new daemon finds the running jobs, takes over their leases and carries on. An ACP job continues the same turn.
 
-- The old daemon leaves its running jobs alive, but their leases stop being renewed. When a lease expires, the new daemon kills what's left of that attempt.
-- The job then runs again if it has attempts left. Otherwise it becomes `dead`, so a running job with `--max-attempts 1` can't recover by itself. A job past its deadline becomes `timed_out`.
-- Commands start again from the beginning. ACP jobs try to load their saved session, but may repeat a turn.
+- The keeper starts with the first job and exits after 120 seconds with no jobs. `COORDINATE_KEEPER_IDLE_S` changes the wait. Its files are in `runs/` next to the queue database.
+- A daemon that is stopping extends the lease of its running jobs by ten minutes, so they stay alive while it is down. A restart that takes longer falls back to the rule below.
+- If the keeper itself stops or crashes, the jobs it held lose their output. The new daemon then kills what's left of that attempt, and the job runs again if it has attempts left, or becomes `dead` otherwise. A job past its deadline becomes `timed_out`. Commands start again from the beginning. ACP jobs try to load their saved session, but may repeat a turn.
+- `COORDINATE_NO_KEEPER=1` turns the keeper off, and the daemon then owns the jobs as before: a restart interrupts running jobs and applies the same rule. This is also the mode on Windows and the fallback when the keeper can't start.
+
+A service manager doesn't take the keeper down with the daemon. The generated systemd unit uses `KillMode=process` and the launchd plist sets `AbandonProcessGroup`. After a binary change, a daemon run by a service manager exits with status 75 and the manager starts the new one. Reinstall the service with `service install --force` to get these settings in an existing unit.
 
 ## Run as a service
 

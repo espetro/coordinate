@@ -1,6 +1,6 @@
 # Re-adoption of agents across a daemon restart
 
-Date: 2026-11-22. Status: design, nothing implemented. Evidence tags: M = measured by us, R = read in source or a project's own docs, K = from memory, unverified.
+Date: 2026-11-22. Status: superseded in part on 2026-12-01. The Python-era design below was not built. What shipped is one keeper process for all jobs (`src/keeper.ts`, `src/runs.ts`, `src/acp-run.ts`) instead of a host per job, with the journal as files in a run directory and adoption by journal replay. See `research/2026-12-01-durable-restarts.md`. A host per job (the design in this file) stays a fallback to assess later, for example when users need per-job isolation or a keeper crash proves too costly. It is not planned. Evidence tags: M = measured by us, R = read in source or a project's own docs, K = from memory, unverified.
 
 Inputs: `.agents/docs/orchestrator-framing.md` (requirement 3, Assessment 7 and 9), `.agents/docs/bench-v2.md` (`orchestrator-kill`), `.agents/docs/fallback-design.md`, `src/fleet/daemon.py`, `src/fleet/queue.py`, `bench/stub_acp_agent.py`, `bench/acp_client.py`, `ARCHITECTURE.md`, and the sibling `fleet-acp` checkout (`src/run.js`, `bin/fleet-acp.js`).
 
