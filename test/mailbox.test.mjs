@@ -216,3 +216,21 @@ test("CLI inbox --peek does not consume", () => {
   assert.equal(p1.stdout.trim().split("\n").length, 1);
   assert.equal(p2.stdout.trim().split("\n").length, 1, "still there after two peeks");
 });
+
+test("CLI bare inbox reads your own mail; foreign reads and acks are recorded", () => {
+  const r = rig();
+  r.env.COORDINATE_JOB_ID = "7";
+  const id = cli(r, "send", "job:7", "for you").stdout.trim();
+  const own = cli(r, "inbox", "--peek");
+  assert.equal(own.status, 0, own.stderr);
+  assert.equal(JSON.parse(own.stdout.trim()).payload.text, "for you");
+  const events = () => cli(r, "events").stdout;
+  assert.doesNotMatch(events(), /inbox_read_foreign/);
+  cli(r, "inbox", "agent:other", "--peek");
+  assert.match(events(), /inbox_read_foreign/);
+  const ack = cli(r, "inbox", "--ack", id);
+  assert.equal(ack.status, 0, ack.stderr);
+  assert.match(events(), /message_acked/);
+  assert.equal(cli(r, "inbox", "--peek").stdout.trim(), "", "an acked message is no longer pending");
+  assert.equal(cli(r, "inbox", "--ack", "999").status, 1);
+});

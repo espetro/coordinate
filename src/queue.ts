@@ -1441,6 +1441,24 @@ export function wakeDueMail(db: Database): void {
   }
 }
 
+// The recipient confirms it acted on a message. `delivered` only says that an
+// inbox call returned it. Returns the message owner, or null for an unknown or
+// dead-lettered id.
+export function ackMessage(db: Database, id: number): string | null {
+  const now = Date.now() / 1000;
+  using _tx = writeTx(db);
+  const row = qOne(db, "SELECT owner_id AS o FROM mailbox WHERE id=? AND state<>'dead'", [id]) as { o: string } | null;
+  if (row === null) {
+    return null;
+  }
+  qRun(
+    db,
+    "UPDATE mailbox SET state='delivered', delivered_at=COALESCE(delivered_at, ?), acked_at=COALESCE(acked_at, ?) WHERE id=?",
+    [now, now, id],
+  );
+  return row.o;
+}
+
 // Visible messages for an owner: pending and due. mark=true transitions them
 // to delivered in the same transaction (read-and-consume); otherwise peeking.
 export function inboxMessages(db: Database, owner: string, mark: boolean, includeFuture: boolean): MailMessage[] {

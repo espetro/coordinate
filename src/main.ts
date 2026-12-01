@@ -1100,7 +1100,10 @@ async function main(): Promise<void> {
     }
     process.stdout.write(String(id) + "\n");
   } else if (verb === "inbox") {
-    // coordinate inbox [owner] [--self] [--peek] [--all] [--follow]
+    // coordinate inbox [owner] [--self] [--peek] [--all] [--follow] [--ack ID]
+    const jobId = env("JOB_ID");
+    const self = jobId ? "job:" + jobId : "pid:" + String(process.ppid);
+    const acks: number[] = [];
     let owner: string | null = null;
     let peek = false;
     let includeFuture = false;
@@ -1108,8 +1111,13 @@ async function main(): Promise<void> {
     for (let i = 0; i < rest.length; i++) {
       const t = rest[i];
       if (t === "--self") {
-        const v = env("JOB_ID");
-        owner = v ? "job:" + v : "pid:" + process.ppid;
+        owner = self;
+      } else if (t === "--ack") {
+        const id = Number(rest[++i]);
+        if (!Number.isInteger(id) || id <= 0) {
+          fail("inbox --ack: give a message id");
+        }
+        acks.push(id);
       } else if (t === "--peek") {
         peek = true;
       } else if (t === "--all") {
@@ -1122,8 +1130,23 @@ async function main(): Promise<void> {
         fail("inbox: unknown argument " + t);
       }
     }
+    // Reading or acknowledging another owner's mail is allowed (the boundary is
+    // cooperative), and recorded so it shows up in `events`.
+    if (acks.length > 0) {
+      for (const id of acks) {
+        const to = q.ackMessage(db, id);
+        if (to === null) {
+          fail("inbox --ack: no live message " + String(id));
+        }
+        q.emit(db, null, "message_acked", { message_id: id, owner: to, by: self });
+      }
+      return;
+    }
     if (owner === null) {
-      fail("inbox: give an owner (agent:<name>, job:<id>, pid:<n>) or --self");
+      owner = self;
+    }
+    if (owner !== self) {
+      q.emit(db, null, "inbox_read_foreign", { owner: owner, reader: self, consumed: !peek });
     }
     const seen: Record<number, boolean> = {};
     const printMsgs = (): void => {
