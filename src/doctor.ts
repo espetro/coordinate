@@ -5,6 +5,7 @@
 
 import * as fs from "node:fs";
 import { Database } from "@cutils/sqlite";
+import { inspect } from "./adoption.ts";
 import { ConfigError, validateConfig } from "./config.ts";
 import { configPath, dbPath, env } from "./env.ts";
 import * as q from "./queue.ts";
@@ -117,6 +118,11 @@ export function doctor(): Report {
   }
 
   rows.push(row("disk", true, "skipped: no statfs in the scriptc stdlib subset"));
+
+  // how much of the workflow is wired up: informational unless broken
+  for (const c of inspect()) {
+    rows.push(row(c.name, c.ok, c.detail + (c.fix === null ? "" : "; fix: " + c.fix)));
+  }
 
   let healthy = true;
   for (const r of rows) {

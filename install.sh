@@ -111,4 +111,5 @@ if [ -n "$SCRIPTS" ]; then
 fi
 
 "$PREFIX/coordinate" --help >/dev/null
-echo "coordinate --help: ok (run '$PREFIX/coordinate stats' to use)"
+echo "coordinate --help: ok"
+echo "next: run '$PREFIX/coordinate setup' to see what is left to wire up"

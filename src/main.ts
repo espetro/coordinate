@@ -25,7 +25,7 @@ function cfgMode(): string {
 function usage(): string {
   return (
     "usage: coordinate <verb> [args]\n" +
-    "verbs: enqueue, wait <id>, acp list|check, metrics, prune, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
+    "verbs: setup, enqueue, wait <id>, acp list|check, metrics, prune, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
     "audit [--json] [--drift-only] classifies resident agent sessions as queued, seated, parked, unseated-t3 or ad-hoc; report-only\n" +
     "jobs [--status a,b] [--kind a,b] [--search TEXT] [--sort id|created|priority|status|runtime] [--asc|--desc] [--limit N] [--json] [--watch] prints a human table; --json emits one v1 job JSON object per line (see docs/machine-schema.md)\n" +
     "logs <id> prints the newest captured stdout and stderr; --attempt N reads that attempt, --json emits paths and byte counts, --follow tails new output\n" +
@@ -35,6 +35,7 @@ function usage(): string {
     "enqueue --acp <agent> --cwd <dir> --prompt <text> queues an agent session; --permission allow|reject answers the agent's tool requests (default reject), --registry FILE replaces the agent list\n" +
     "wait <id> [--timeout DUR] prints the job's output until it ends; exits 0 when done, 1 otherwise, 124 on timeout\n" +
     "prune [--older-than DUR] [--dry-run] [--vacuum] deletes finished jobs, events and logs past the retention period ([retention] ttl, default 30d)\n" +
+    "setup [--all|--service|--guard|--seats] [--guard-mode warn|block] [--dry-run] [--json] shows what is wired up and changes only what the flags name\n" +
     "metrics [--since 24h|7d|all] [--json] reports the work the queue carried: jobs, wait and run times, seats, agent sessions, drift (default 7d)\n" +
     "acp list [--json] shows the agents --acp accepts; acp check <agent> runs the protocol handshake without sending a prompt\n" +
     "enqueue options:\n" +
@@ -1293,6 +1294,111 @@ async function main(): Promise<void> {
   } else if (verb === "doctor") {
     const { run } = await import("./doctor.ts");
     run();
+  } else if (verb === "setup") {
+    // Report what is wired up; change something only for the flags given.
+    const opts = { service: false, guard: false, seats: false, guardMode: null as string | null, dryRun: false };
+    let asJson = false;
+    for (let i = 0; i < rest.length; i++) {
+      const t = rest[i];
+      if (t === "--service") opts.service = true;
+      else if (t === "--guard") opts.guard = true;
+      else if (t === "--seats") opts.seats = true;
+      else if (t === "--all") {
+        opts.service = true;
+        opts.guard = true;
+        opts.seats = true;
+      } else if (t === "--guard-mode") {
+        i = i + 1;
+        const mode = i < rest.length ? rest[i] : "";
+        if (mode !== "warn" && mode !== "block") {
+          fail("setup --guard-mode: expected warn or block");
+        }
+        opts.guardMode = mode;
+      } else if (t === "--dry-run") opts.dryRun = true;
+      else if (t === "--json") asJson = true;
+      else fail("setup: unknown argument " + t);
+    }
+    if (opts.guardMode !== null && !opts.guard) {
+      fail("setup: --guard-mode needs --guard or --all");
+    }
+    const adoption = await import("./adoption.ts");
+    // with --json, stdout carries only the report
+    const say = (text: string): void => {
+      if (asJson) {
+        process.stderr.write(text);
+      } else {
+        process.stdout.write(text);
+      }
+    };
+    let ok = true;
+    if (opts.guard) {
+      const args: string[] = [];
+      if (opts.guardMode !== null) {
+        args.push("--mode", opts.guardMode);
+      }
+      if (opts.dryRun) {
+        args.push("--dry-run");
+      }
+      say("guard hook:\n");
+      ok = adoption.runInstaller("coordinate-guard-install", args, say) && ok;
+    }
+    if (opts.seats) {
+      if (!fs.existsSync(adoption.t3SettingsPath())) {
+        say("seats: no T3 settings at " + adoption.t3SettingsPath() + "; skipped\n");
+      } else {
+        say("seat wrapper:\n");
+        ok = adoption.runInstaller("coordinate-seat-install", opts.dryRun ? ["--dry-run"] : [], say) && ok;
+      }
+    }
+    // last, because a failed service install ends the process
+    if (opts.service) {
+      const svc = await import("./service.ts");
+      const running = q.liveDaemonPid(db);
+      if (process.platform === "win32") {
+        say("service: not supported on Windows; skipped\n");
+      } else if (fs.existsSync(svc.unitPath())) {
+        say("service: already installed at " + svc.unitPath() + "\n");
+      } else if (running !== null) {
+        say("service: a daemon is already running (pid " + running + "); stop it, then run `coordinate service install`\n");
+      } else if (opts.dryRun) {
+        say("service: would install " + svc.unitPath() + " and start the daemon\n");
+      } else if (asJson) {
+        fail("setup: install the service without --json (use `coordinate service install`)");
+      } else {
+        svc.cmdInstall([]);
+      }
+    }
+    const components = adoption.inspect();
+    const daemon = q.liveDaemonPid(db);
+    const next: string[] = [];
+    if (daemon === null) {
+      next.push("coordinate daemon   (or `coordinate setup --service` to start it on login)");
+    }
+    for (const c of components) {
+      if (c.fix !== null && c.name !== "service") {
+        next.push(c.fix + "   (preview with --dry-run)");
+      }
+    }
+    next.push(adoption.exampleCommand());
+    next.push("coordinate metrics");
+    if (asJson) {
+      process.stdout.write(JSON.stringify({ v: 1, daemon_pid: daemon, components, next }) + "\n");
+    } else {
+      const line = (ready: boolean, name: string, detail: string): void => {
+        process.stdout.write((ready ? "ready " : "todo  ") + name.padEnd(11) + detail + "\n");
+      };
+      line(daemon !== null, "daemon", daemon === null ? "not running, so queued jobs do not start" : "running (pid " + daemon + ")");
+      for (const c of components) {
+        line(c.ready, c.name, c.detail);
+      }
+      process.stdout.write("next:\n");
+      for (const n of next) {
+        process.stdout.write("  " + n + "\n");
+      }
+    }
+    if (!ok || components.some((c) => !c.ok)) {
+      process.exit(1);
+    }
   } else if (verb === "service") {
     const svc = await import("./service.ts");
     const action = rest[0];
