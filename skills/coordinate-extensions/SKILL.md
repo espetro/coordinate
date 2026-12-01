@@ -5,11 +5,11 @@ description: "Extend coordinate without forking it: pipe job events into externa
 
 # Extending coordinate
 
-Coordinate has exactly two extension points, both event-driven. There is no plugin API, no hooks config and no in-process loading — every extension is an ordinary external program that reads the event stream. Pick the shape by whether your consumer needs memory between events.
+Coordinate has exactly two extension points, both event-driven. There is no plugin API and no in-process loading (the only hooks config binds keys in `coordinate tui`). Every extension is an ordinary external program that reads the event stream. Pick the shape by whether your consumer needs memory between events.
 
 ## The event stream
 
-Every state transition writes one row to the `events` table. Kinds emitted today:
+Every state transition writes one row to the `events` table. Job kinds:
 
 `enqueued`, `claimed`, `done`, `failed`, `timed_out`, `cancelled`, `dead`, `requeued`, `parked`, `released`
 
@@ -25,12 +25,23 @@ Each event is `{id, ts, job_id, kind, data}` where `data` is a kind-specific JSO
 | `dead`, `requeued` | `reason` (e.g. `"lease expired"`, `"dead retry"`), `attempt` when known |
 | `parked` | `waiting_on` (the event id the job waits for) |
 | `released` | `event` (the released event id) |
+| `woken` | `message_id` (mail woke a parked job) |
 
-Event `id` is a monotonic integer — it is the resume cursor.
+Other kinds describe the queue as a whole and have a null `job_id`:
+
+| Kind | `data` fields |
+| --- | --- |
+| `lease_granted`, `lease_released`, `lease_reaped` | `grant_id`, `key`; `owner` on grant and reap |
+| `wait_enqueued`, `wait_cancelled`, `wait_expired` | `wait_id`; the key, owner or reason where relevant |
+| `message_sent`, `message_dead` | `owner`; `message_id`, `kind` and `sender` on send, `count` on dead letters |
+| `session_drift` | `unseated`, `totals` (only with observability set to `full`) |
+| `upgrade_detected` | `bin`, `pid` |
+
+Event `id` is a monotonic integer and serves as the resume cursor.
 
 Event `data` never carries raw output. The captured stdout and stderr of a cmd attempt live in files under the state directory; the terminal event points at them through `data.logs.stdout` and `data.logs.stderr`, and `coordinate logs <job>` reads them.
 
-## Shape 1: stateless — `forward --exec`
+## Shape 1: stateless, `forward --exec`
 
 Use when each event can be handled independently: notifications, webhooks, logging, chat posts.
 
@@ -46,21 +57,21 @@ Contract:
 - Cursor file (`$XDG_STATE_HOME/coordinate/forward-cursor` by default) advances only after a successful send; a failed event is retried on the next poll. Filtered-out kinds advance the cursor without sending.
 - Default kinds: `done,failed,timed_out,cancelled,dead,requeued`. Pass `--kinds` to change; an empty set means all.
 
-Example — ntfy push (see `examples/ntfy-forward.sh`):
+Example, ntfy push (see `examples/ntfy-forward.sh`):
 
 ```
 coordinate forward --exec 'curl -s -m 3 -d "{message}" "https://ntfy.sh/$NTFY_TOPIC"'
 ```
 
-Example — append every event to an audit log:
+Example, append every event to an audit log:
 
 ```
 coordinate forward --kinds enqueued,claimed,done,failed,dead --exec 'cat >> ~/coord-audit.jsonl'
 ```
 
-Limitation: the command is spawned fresh per event. No state survives between events — no dedup, no "3 failures in 10 min", no counters. If you need that, use shape 2.
+Limitation: the command is spawned fresh per event. No state survives between events: no dedup, no "3 failures in 10 min", no counters. If you need that, use shape 2.
 
-## Shape 2: stateful — tail `events --follow`
+## Shape 2: stateful, tail `events --follow`
 
 Use when the consumer must remember things: rate limiting, aggregation, correlation across jobs, dashboards, auto-`release` on patterns.
 
@@ -84,7 +95,7 @@ coordinate events --follow --since <last_id> | while read -r ev; do
 done
 ```
 
-Example — auto-release a parked job when its dependency finishes:
+Example, auto-release a parked job when its dependency finishes:
 
 ```
 coordinate events --follow | jq -c 'select(.kind=="done")' |
@@ -94,7 +105,7 @@ while read -r ev; do
 done
 ```
 
-Example — failure alerter with dedup (what `forward` cannot do): keep a small state file, count `failed`/`dead` per repo in a sliding window, notify only past a threshold.
+Example, a failure alerter with dedup (what `forward` cannot do): keep a small state file, count `failed`/`dead` per repo in a sliding window, notify only past a threshold.
 
 ## Choosing
 
@@ -108,13 +119,13 @@ Example — failure alerter with dedup (what `forward` cannot do): keep a small 
 ## Operational notes
 
 - One DB per device; a forwarder or consumer sees only its local queue. To watch several machines, run one consumer per device (or point each at its own `COORDINATE_DB`).
-- `forward` polls every `--interval` seconds (default 2); `events --follow` polls every 500 ms. Neither is a push API — expect seconds-scale latency.
+- `forward` polls every `--interval` seconds (default 2); `events --follow` polls every 500 ms. Neither is a push API, so expect seconds-scale latency.
 - Run long-lived consumers under your own supervisor (tmux, launchd, systemd). Coordinate does not manage them.
-- A `forward` command that exits non-zero stalls that event's cursor until it succeeds; make sink commands idempotent or tolerant of retries. A sink that can *never* succeed freezes the forwarder at that event forever — verify reachability once before leaving it running (e.g. `t3 thread send` only reaches threads on its own T3 environment; a forwarder on a remote VPS cannot page threads elsewhere — use a pull-side watchdog there instead).
+- A `forward` command that exits non-zero stalls that event's cursor until it succeeds; make sink commands idempotent or tolerant of retries. A sink that can *never* succeed freezes the forwarder at that event forever, so verify reachability once before leaving it running (e.g. `t3 thread send` only reaches threads on its own T3 environment; a forwarder on a remote VPS cannot page threads elsewhere. Use a pull-side watchdog there instead).
 
 ## What does not exist
 
-The old Python plugin runner (manifest + `~/.config/coordinate/plugins/`, `frontend`/`resume`/`hook` interfaces) was retired before the TypeScript port. `forward --exec` and `events --follow` cover its use cases; the design rationale is in `.agents/docs/archive/extensibility.md`. If a real second consumer appears (e.g. non-ACP resume providers), revisit then — do not rebuild the loader speculatively.
+The old Python plugin runner (manifest + `~/.config/coordinate/plugins/`, `frontend`/`resume`/`hook` interfaces) was retired before the TypeScript port. `forward --exec` and `events --follow` cover its use cases; the design rationale is in `.agents/docs/archive/extensibility.md`. If a real second consumer appears (e.g. non-ACP resume providers), revisit then, and do not rebuild the loader speculatively.
 
 ## External scheduler policies
 

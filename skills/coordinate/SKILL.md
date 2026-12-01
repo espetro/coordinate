@@ -1,6 +1,6 @@
 ---
 name: coordinate
-description: "Durable per-device job/session queue (SQLite + single binary). Use when enqueueing background or batch work that must survive restarts, bounding concurrency per machine/repo, parking jobs until an event, or tracking headless jobs with an event feed. Interactive work stays with your own threads; coordinate is for the queue."
+description: "Durable per-device job/session queue (SQLite + single binary). Use when enqueueing background or batch work that must be tracked and retried, bounding concurrency per machine/repo, parking jobs until an event, or tracking headless jobs with an event feed. Interactive work stays with your own threads; coordinate is for the queue."
 ---
 
 # coordinate
@@ -60,16 +60,20 @@ coordinate lease list / lease waits   # live state as NDJSON
 - Every cmd attempt's stdout and stderr are captured into files under the state directory (`logs/<job>-<attempt>.*.log`); the durable `job_logs` table links job, attempt and paths. `coordinate logs JOB_ID` reads them, `--json` gives paths and byte counts without the output. Events carry the paths, never the output.
 - `coordinate why JOB_ID` explains a job from the live rows: what holds it (waiting event, saturated cap, spent budget), the next step and the log pointers. `coordinate health --json` gives scripts and panels one fixed summary object.
 - `coordinate tui` is the human triage screen (arrows move, `/` filters, `s` sort, `f` state, enter details, `x` cancel, `R` retry, `e` release, `q` quit). It needs a terminal and refuses a pipe. Agents should not scrape it: the machine surfaces above are the contract.
-- Daemon claims `cmd` jobs, heartbeats leases and reaps dead owners. Only an expired lease is retried, up to `--max-attempts`, then the job is `dead`. A job that exits non-zero goes to `failed` and stays there until `dead retry` revives it.
+- Daemon claims `cmd` and `acp` jobs, heartbeats leases and reaps dead owners. Only an expired lease is retried, up to `--max-attempts`, then the job is `dead`. A job that exits non-zero goes to `failed` and stays there until `dead retry` revives it.
 - The concurrency caps are runtime-adjustable: `coordinate cap set --machine-cap N` writes the value into the queue DB and the daemon re-reads it on every claim, so raising the cap starts queued jobs with no daemon restart, and lowering it never interrupts running jobs (claims pause until the count drains). `--force` accepts a decrease below the current running count.
+
+## Restarts
+
+Queued and parked jobs survive a daemon restart or upgrade, but a restart can interrupt running ones. An interrupted job runs again only if it has attempts left, otherwise it becomes `dead`. Restart or upgrade when no jobs are running.
 
 ## Watching dispatched jobs
 
-Queue jobs outlive your turn. After enqueueing work you must follow up on, arm a wake-up mechanism **before ending the turn** — never leave running jobs unwatched:
+Queue jobs outlive your turn. After enqueueing work you must follow up on, arm a wake-up mechanism **before ending the turn**. Never leave running jobs unwatched:
 
 - **Same device**: `forward --exec` can page a sink you control (chat webhook, `t3 thread send` to a thread on the same T3 environment, a status file your monitor tails).
 - **Remote device**: you cannot push events across environments (`t3 thread send` only reaches threads on its own T3 environment). The reliable pattern is **pull**: arm a scheduled task/interval watchdog that ssh-checks `coordinate stats`/`status` on the remote, acts on terminal transitions (merge the worktree branch, `dead retry`, re-dispatch), and disables itself when the queue is clear.
-- Ending a turn with queued/running jobs and no armed watchdog is a process bug — the workstream's completion will go unnoticed.
+- Ending a turn with queued/running jobs and no armed watchdog is a process bug: the workstream's completion will go unnoticed.
 
 ## Tool leases
 
@@ -81,14 +85,14 @@ grant=$(coordinate lease acquire tool:tsc:$(git rev-parse --git-common-dir 2>/de
 coordinate lease release "$grant"
 ```
 
-The easier path is `coordinate run`, which classifies, acquires, babysits and releases in one wrapper — use it for every heavy command you run yourself, inside or outside the queue:
+The easier path is `coordinate run`, which classifies, acquires, babysits and releases in one wrapper. Use it for every heavy command you run yourself, inside or outside the queue:
 
 ```
 coordinate run -- vitest run
 coordinate run -- pnpm tsc --noEmit
 ```
 
-It exits with the tool's own code, passes unmatched commands straight through, and prints `waiting for <key>` on stderr when it queues. Default heavy classes (vitest/jest/playwright, tsc/vite, cargo, docker, package-manager installs) serialize per project out of the box; raise parallelism in `config.toml` `[slots]`, e.g. `"tool:vitest:*" = 4`. Heavy runs inside enqueued jobs are already leased by the daemon at spawn — do not wrap those again.
+It exits with the tool's own code, passes unmatched commands straight through, and prints `waiting for <key>` on stderr when it queues. Default heavy classes (vitest/jest/playwright, tsc/vite, cargo, docker, package-manager installs) serialize per project out of the box; raise parallelism in `config.toml` `[slots]`, e.g. `"tool:vitest:*" = 4`. Heavy runs inside enqueued jobs are already leased by the daemon at spawn, so do not wrap those again.
 
 Exit 3 means the wait timed out, exit 4 cancelled or ungrantable. Stay alive while the tool runs: the default owner is your parent process, and dead owners are reaped (leases released, waits cancelled). The TTL (`COORDINATE_LEASE_S`, 30s) is the backstop; long runs heartbeat with `lease refresh`.
 
@@ -108,7 +112,7 @@ A seat is a lease on the device budget (`machine:<name>`), so seats and queued j
 
 ## ACP agent sessions
 
-`enqueue --acp <agent> --cwd <dir> --prompt <text>` enqueues an ACP agent-session job: the daemon spawns the agent, speaks Agent Client Protocol over its stdio, and drives one turn. The `sessionId` is persisted into the job payload as soon as it exists, so a daemon that dies mid-turn and restarts resumes the SAME session via `session/load` instead of starting over. The agent comes from the registry (`--registry FILE`, JSON `{"<name>": {"command": ..., "args": [...]}}`; default `bench/agents.stub.json` relative to the daemon's cwd), or from `COORDINATE_ACP_CMD` which overrides the registry with one full command line for every `--acp` job.
+`enqueue --acp <agent> --cwd <dir> --prompt <text>` enqueues an ACP agent-session job: the daemon spawns the agent, speaks Agent Client Protocol over its stdio, and drives one turn. The `sessionId` is persisted into the job payload as soon as it exists, so a daemon that dies mid-turn and restarts resumes the SAME session via `session/load` instead of starting over. Pass the agent registry with `--registry FILE` (JSON `{"<name>": {"command": ..., "args": [...]}}`); the default path, `bench/agents.stub.json` under the daemon's cwd, is not shipped. `COORDINATE_ACP_CMD` replaces the registry's command line for every `--acp` job, but the registry must still load and list the agent.
 
 ## Verified platforms
 
