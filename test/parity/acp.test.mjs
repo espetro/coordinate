@@ -7,7 +7,7 @@ import { test } from "node:test";
 import * as assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { rig, cli, one } from "./helpers.mjs";
+import { rig, cli, one, rows } from "./helpers.mjs";
 
 // helpers.mjs has no waitFor; a local poller.
 async function waitFor(fn, ms = 30000, step = 100) {
@@ -64,8 +64,9 @@ test("test_acp_enqueue_runs_and_persists_session", { timeout: 60000 }, async () 
   }
 });
 
-test("test_acp_kill9_daemon_restarts_same_session", { timeout: 90000 }, async () => {
+async function kill9Case(direct) {
   const { r, registry } = stubRig(6000); // long turn: the kill lands mid-turn
+  if (direct) r.env.COORDINATE_NO_KEEPER = "1";
   const cwd = fs.realpathSync(fs.mkdtempSync(path.join(r.dir, "job-")));
   const out = cli(r, "enqueue", "--acp", "stub", "--cwd", cwd, "--prompt", "hi", "--registry", registry);
   assert.equal(out.status, 0, out.stderr);
@@ -79,10 +80,11 @@ test("test_acp_kill9_daemon_restarts_same_session", { timeout: 90000 }, async ()
       return JSON.parse(row.payload).session;
     }, 20000);
     assert.ok(session, "sessionId should be persisted before the kill");
+    // the prompt is on its way: wait until the agent has begun the turn
+    await waitFor(() => fs.existsSync(path.join(cwd, ".stub-acp-sessions.json")), 10000);
   } finally {
     killDaemon(d1);
   }
-  // lease (2s) expires; the second daemon reaps, requeues and resumes the SAME session
   const d2 = spawnDaemon(r);
   try {
     const done = await waitFor(() => {
@@ -91,14 +93,31 @@ test("test_acp_kill9_daemon_restarts_same_session", { timeout: 90000 }, async ()
     }, 60000);
     assert.ok(done, "job should reach done after the restart");
     const final = one(r, "SELECT attempts, payload FROM jobs WHERE id=" + jid);
-    assert.equal(final.attempts, 2, "the requeued attempt should have run");
     assert.equal(JSON.parse(final.payload).session, session, "resume keeps the same session id");
     const state = JSON.parse(fs.readFileSync(path.join(cwd, ".stub-acp-sessions.json"), "utf8"));
-    assert.equal(state.sessions[session].loads, 1, "the second attempt should have session/load'ed");
     assert.equal(state.sessions[session].turns_done, 1, "only one turn should count as done");
+    return { final, state, session, r };
   } finally {
     stopDaemon(d2);
   }
+}
+
+// Direct lane (no keeper): the lease expires, the second daemon requeues the
+// job and resumes the SAME session with session/load.
+test("test_acp_kill9_daemon_restarts_same_session", { timeout: 90000 }, async () => {
+  const { final, state, session } = await kill9Case(true);
+  assert.equal(final.attempts, 2, "the requeued attempt should have run");
+  assert.equal(state.sessions[session].loads, 1, "the second attempt should have session/load'ed");
+});
+
+// Keeper lane: the agent keeps its turn, the second daemon adopts the run and
+// reads the same turn's answer from the journal. No new attempt, no reload.
+test("test_acp_kill9_daemon_is_adopted_same_turn", { timeout: 90000 }, async () => {
+  const { final, state, session, r } = await kill9Case(false);
+  assert.equal(final.attempts, 1, "an adopted job is not a new attempt");
+  assert.equal(state.sessions[session].loads ?? 0, 0, "the session was not reloaded");
+  const events = rows(r, "SELECT kind FROM events WHERE job_id=1").map((e) => e.kind);
+  assert.ok(events.includes("run_adopted"), events.join(","));
 });
 
 test("test_acp_enqueue_requires_cwd_and_prompt", { timeout: 30000 }, () => {

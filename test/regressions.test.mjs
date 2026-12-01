@@ -447,7 +447,7 @@ test("X2: a nonexistent cwd fails the job and the daemon stays up", { timeout: D
 });
 
 test("X3: reap kills the surviving process group before the job is requeued (queue.py:386-465)", { timeout: DAEMON_T }, async () => {
-  const r = rig({ COORDINATE_LEASE_S: "2" });
+  const r = rig({ COORDINATE_LEASE_S: "2", COORDINATE_NO_KEEPER: "1" });
   r.extraPgids = [];
   try {
     cli(r, "enqueue", "--", "sleep", "317");
@@ -472,6 +472,7 @@ test("X4: SIGTERM stops the daemon even while a job is running", { timeout: DAEM
     cli(r, "enqueue", "--", "sleep", "318");
     const d = startDaemon(r);
     assert.ok(await waitFor(() => status(r, 1) === "running", 8000), "job never started");
+    assert.ok(await waitFor(() => rows(r, "SELECT pgid FROM jobs WHERE id=1")[0]?.pgid, 8000), "the keeper never started the job");
     await new Promise((res) => setTimeout(res, 500)); // let the loop settle into its idle pump
     d.child.kill("SIGTERM");
     assert.ok(await waitFor(() => d.exited, 6000), "daemon is still alive 6s after SIGTERM (Python exited immediately)");

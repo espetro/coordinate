@@ -1518,4 +1518,53 @@ export function setProc(db: Database, jid: number, owner: string, pgid: number):
   qRun(db, "UPDATE jobs SET pgid=? WHERE id=? AND status='running' AND lease_owner=?", [pgid, jid, owner]);
 }
 
+// A job that a previous daemon left running, for adoption after a restart.
+export interface HeldJob {
+  id: number;
+  kind: string;
+  payload: string;
+  attempts: number;
+  pgid: number | null;
+  lease_owner: string;
+}
+
+export function heldByOthers(db: Database, owner: string): HeldJob[] {
+  return qAll(
+    db,
+    "SELECT id, kind, payload, attempts, pgid, lease_owner FROM jobs WHERE status='running' AND lease_owner IS NOT NULL AND lease_owner<>?",
+    [owner],
+  ) as HeldJob[];
+}
+
+// Take over the lease of a running job from the daemon that held it. The
+// compare on the old owner makes two competing daemons safe: one wins.
+export function adoptLease(db: Database, jid: number, from: string, owner: string): boolean {
+  const exp = Date.now() / 1000 + LEASE_S;
+  using _tx = writeTx(db);
+  const cur = qRun(db, "UPDATE jobs SET lease_owner=?, lease_expires_at=? WHERE id=? AND status='running' AND lease_owner=?", [owner, exp, jid, from]);
+  if (cur.changes > 0) {
+    qRun(db, "UPDATE concurrency_slots SET lease_expires_at=? WHERE job_id=?", [exp, jid]);
+    qRun(db, "UPDATE leases SET lease_expires_at=? WHERE owner_id=?", [exp, "job:" + jid]);
+  }
+  return cur.changes > 0;
+}
+
+// A stopping daemon leaves its keeper-held jobs a longer lease, so the
+// replacement has time to adopt them before the reaper would requeue them.
+export function handoffLease(db: Database, jid: number, owner: string, graceS: number): void {
+  const exp = Date.now() / 1000 + graceS;
+  using _tx = writeTx(db);
+  const cur = qRun(db, "UPDATE jobs SET lease_expires_at=? WHERE id=? AND status='running' AND lease_owner=?", [exp, jid, owner]);
+  if (cur.changes > 0) {
+    qRun(db, "UPDATE concurrency_slots SET lease_expires_at=? WHERE job_id=?", [exp, jid]);
+    qRun(db, "UPDATE leases SET lease_expires_at=? WHERE owner_id=?", [exp, "job:" + jid]);
+  }
+}
+
+// Whether a job's current attempt still runs: used to sweep leftover run directories.
+export function runningAttempt(db: Database, jid: number): number | null {
+  const row = qOne(db, "SELECT attempts FROM jobs WHERE id=? AND status='running'", [jid]) as { attempts: number } | null;
+  return row === null ? null : row.attempts;
+}
+
 export { configPath, dbPath };

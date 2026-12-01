@@ -38,8 +38,10 @@ function acceptanceRig(extra = {}) {
   });
 }
 
+// Without the keeper (the direct lane) a killed daemon takes its jobs' pipes
+// with it, so the lease expires and the job is run again.
 test("test_kill9_daemon_mid_job_retries", { timeout: DAEMON_T }, async () => {
-  const r = acceptanceRig();
+  const r = acceptanceRig({ COORDINATE_NO_KEEPER: "1" });
   try {
     const marker = path.join(r.dir, "marker");
     const out = cli(r, "enqueue", "--cwd", r.dir, "--shell", "--", `echo run >> ${marker}; sleep 2`);
@@ -60,6 +62,33 @@ test("test_kill9_daemon_mid_job_retries", { timeout: DAEMON_T }, async () => {
     assert.equal(row.status, "done");
     assert.equal(row.attempts, 2);
     assert.equal(fs.readFileSync(marker, "utf8").split("\n").filter((l) => l !== "").length, 2);
+  } finally {
+    await cleanup(r);
+  }
+});
+
+// With the keeper the command keeps running, the next daemon adopts it and the
+// job finishes in the same attempt: nothing runs twice.
+test("test_kill9_daemon_mid_job_is_adopted", { timeout: DAEMON_T }, async () => {
+  const r = acceptanceRig();
+  try {
+    const marker = path.join(r.dir, "marker");
+    const out = cli(r, "enqueue", "--cwd", r.dir, "--shell", "--", `echo run >> ${marker}; sleep 4`);
+    assert.equal(out.status, 0, out.stderr);
+    const d = startDaemon(r);
+    const started = await waitFor(() => fs.existsSync(marker) && fs.readFileSync(marker, "utf8").trim() !== "", 15000);
+    assert.ok(started, "the job never ran its command");
+    d.child.kill("SIGKILL");
+    await waitFor(() => d.exited, 5000);
+    assert.equal(jobRow(r, 1).status, "running", "orphaned lease, nobody to finish it");
+    startDaemon(r);
+    const done = await waitFor(() => jobRow(r, 1)?.status === "done", 30000);
+    assert.ok(done, "the second daemon never finished the job");
+    const row = jobRow(r, 1);
+    assert.equal(row.attempts, 1, "an adopted job is not a new attempt");
+    assert.equal(fs.readFileSync(marker, "utf8").split("\n").filter((l) => l !== "").length, 1);
+    const events = rows(r, "SELECT kind FROM events WHERE job_id=1").map((e) => e.kind);
+    assert.ok(events.includes("run_adopted"), "the adoption is recorded: " + events.join(","));
   } finally {
     await cleanup(r);
   }

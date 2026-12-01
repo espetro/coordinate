@@ -47,6 +47,7 @@ export function rig(extraEnv = {}) {
     COORDINATE_MACHINE: "parity",
     XDG_STATE_HOME: path.join(dir, "state"),
     XDG_CONFIG_HOME: path.join(dir, "conf"),
+    COORDINATE_KEEPER_IDLE_S: "3",
     ...extraEnv,
   });
   return { dir, env, db: env.COORDINATE_DB, daemons: [], extraPgids: [] };
@@ -137,7 +138,49 @@ export async function cleanup(r) {
       }
     }
   }
+  stopKeeper(r);
   fs.rmSync(r.dir, { recursive: true, force: true });
+}
+
+// The keeper and the processes it holds live under the rig's own run directory.
+// Each pid is checked against its command line before it is signalled.
+function stopKeeper(r) {
+  const runs = path.join(path.dirname(r.db), "runs");
+  const pids = [];
+  try {
+    pids.push(JSON.parse(fs.readFileSync(path.join(runs, "keeper.json"), "utf8")).pid);
+  } catch {
+    // no keeper was started
+  }
+  let names = [];
+  try {
+    names = fs.readdirSync(runs);
+  } catch {
+    // no runs
+  }
+  for (const n of names) {
+    try {
+      pids.push(JSON.parse(fs.readFileSync(path.join(runs, n, "started.json"), "utf8")).pid);
+    } catch {
+      // not a run directory, or not started
+    }
+  }
+  for (const pid of pids) {
+    if (!(pid > 1)) continue;
+    const ps = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
+    if (ps.status !== 0 || ps.stdout.trim() === "") continue;
+    for (const sig of ["SIGKILL"]) {
+      try {
+        process.kill(-pid, sig);
+      } catch {
+        try {
+          process.kill(pid, sig);
+        } catch {
+          // already gone
+        }
+      }
+    }
+  }
 }
 
 export function status(r, id) {

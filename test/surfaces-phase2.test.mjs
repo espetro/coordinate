@@ -192,6 +192,7 @@ test("logs --json describes the attempt without the output itself", { timeout: 6
     startDaemon(r);
     const done = await waitFor(() => rows(r, "SELECT COUNT(*) AS n FROM job_logs WHERE job_id=" + id)[0].n >= 1, 20000);
     assert.ok(done, "no log metadata was recorded");
+    assert.ok(await waitFor(() => rows(r, "SELECT status FROM jobs WHERE id=" + id)[0].status === "done", 20000), "the job did not finish");
     const recs = records(cli(r, "logs", String(id), "--json"));
     assert.equal(recs.length, 1);
     assert.equal(recs[0].job_id, id);

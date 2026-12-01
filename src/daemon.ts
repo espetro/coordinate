@@ -15,6 +15,20 @@ import { Database } from "@cutils/sqlite";
 import * as q from "./queue.ts";
 import type { AcpHandle } from "./acp.ts";
 import { acpOutcomeNote, acpPayloadOf, startAcpJob } from "./acp.ts";
+import { adoptAcpRun, startAcpViaKeeper } from "./acp-run.ts";
+import type { SpawnSpec } from "./runs.ts";
+import {
+  RUNS_CONTRACT,
+  ensureKeeper,
+  keeperAlive,
+  listRunDirs,
+  pidAlive,
+  readExit,
+  readStarted,
+  removeRunDir,
+  runDir,
+  writeSpawn,
+} from "./runs.ts";
 import { ConfigError, observabilityFull, retentionTtlS, slotLimit, validateConfig } from "./config.ts";
 import { PRUNE_INTERVAL_S, prune, prunedAnything } from "./retention.ts";
 import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
@@ -49,10 +63,24 @@ function syncInterrupt(): Effect<"interrupt"> {
   return succeed("interrupt" as const);
 }
 
+// A running command job. The keeper holds it when `dir` is set and `proc` is
+// null: the daemon then follows the run directory instead of a child handle.
 interface Running {
   jid: number;
-  proc: cp.ChildProcess;
+  proc: cp.ChildProcess | null;
+  dir: string | null;
+  pid: number;
   spawnErrored?: boolean;
+}
+
+// How long a stopping daemon extends the lease of the jobs the keeper holds,
+// so a replacement has time to adopt them.
+const HANDOFF_S = 600;
+
+// The keeper is the default. COORDINATE_NO_KEEPER=1 selects the old direct
+// lane, where the daemon owns the children and a restart ends them.
+function keeperEnabled(): boolean {
+  return env("NO_KEEPER") !== "1" && process.platform !== "win32";
 }
 
 // An in-flight ACP agent-session job: the spawnAcpJob promise drives the protocol
@@ -176,7 +204,7 @@ function mailNote(db: Database, jid: number): string {
   return n === 0 ? "" : "coordinate: " + String(n) + " message(s) waiting, run `coordinate inbox --self`";
 }
 
-function spawnJob(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[], runningAcp: RunningAcp[]): cp.ChildProcess {
+function spawnJob(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[], runningAcp: RunningAcp[]): Running | null {
   if (kind === "acp") {
     // ACP lane: no tool-class matching, no shell; the agent gets pipes and JSON-RPC.
     // Its stdout carries the protocol, so the daemon writes the stdout log itself
@@ -192,16 +220,40 @@ function spawnJob(db: Database, jid: number, owner: string, kind: string, payloa
     if (note !== "") {
       agentPayload.prompt = note + "\n\n" + agentPayload.prompt;
     }
-    const handle = startAcpJob(
-      db,
-      jid,
-      owner,
-      agentPayload,
-      jobEnv(jid, deadlineEnv(db, jid), att.attempt, att.maxAttempts),
-      opened === null ? null : { stdoutFd: opened.stdoutFd, stderrFd: opened.stderrFd },
-    );
+    const env0 = jobEnv(jid, deadlineEnv(db, jid), att.attempt, att.maxAttempts);
+    let handle: AcpHandle | null = null;
+    if (keeperEnabled()) {
+      try {
+        const so = opened === null ? null : opened.pair.stdout;
+        handle = startAcpViaKeeper(
+          db,
+          jid,
+          attempt,
+          owner,
+          agentPayload,
+          env0,
+          opened === null || so === null ? null : { stdoutFd: opened.stdoutFd, stdoutPath: so, stderrPath: opened.pair.stderr === null ? "" : opened.pair.stderr },
+        );
+        if (opened !== null) {
+          // the keeper opens stderr by path; the daemon's copy is not needed
+          fs.closeSync(opened.stderrFd);
+        }
+      } catch (e) {
+        if (!(e instanceof Error) || e.message !== "keeper unavailable") {
+          if (opened !== null) {
+            fs.closeSync(opened.stdoutFd);
+            fs.closeSync(opened.stderrFd);
+          }
+          throw e;
+        }
+        process.stderr.write("coordinate: keeper unavailable, running the agent directly\n");
+      }
+    }
+    if (handle === null) {
+      handle = startAcpJob(db, jid, owner, agentPayload, env0, opened === null ? null : { stdoutFd: opened.stdoutFd, stderrFd: opened.stderrFd });
+    }
     runningAcp.push({ jid, handle, settled: false });
-    return handle.proc;
+    return null;
   }
   const argv0 = argv0Of(kind, payload);
   if (argv0 === null) {
@@ -227,7 +279,7 @@ function spawnJob(db: Database, jid: number, owner: string, kind: string, payloa
   return spawnRaw(db, jid, owner, kind, payload, running);
 }
 
-function spawnRaw(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[]): cp.ChildProcess {
+function spawnRaw(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[]): Running {
   const cmd = payload.cmd;
   // Output capture: the child's stdout and stderr fds are the attempt's log
   // files when they open; otherwise the daemon inherits (the old behavior).
@@ -244,9 +296,31 @@ function spawnRaw(db: Database, jid: number, owner: string, kind: string, payloa
       fs.writeSync(logFds.stderrFd, note + "\n");
     }
   }
+  const att = attemptEnv(db, jid);
+  if (keeperEnabled() && opened !== null && opened.pair.stdout !== null && ensureKeeper()) {
+    // The keeper starts the command and records how it ended. The daemon's log
+    // descriptors close now: the keeper opens the same files by path.
+    const dir = runDir(jid, attemptNow);
+    removeRunDir(dir);
+    const spec: SpawnSpec = {
+      v: RUNS_CONTRACT,
+      mode: "cmd",
+      argv: typeof cmd === "string" ? [] : cmd,
+      shell: typeof cmd === "string" ? cmd : "",
+      cwd: payload.cwd === null ? null : payload.cwd,
+      env: jobEnv(jid, deadlineEnv(db, jid), att.attempt, att.maxAttempts),
+      stdoutPath: opened.pair.stdout,
+      stderrPath: opened.pair.stderr,
+    };
+    if (logFds !== null) {
+      fs.closeSync(logFds.stdoutFd);
+      fs.closeSync(logFds.stderrFd);
+    }
+    writeSpawn(dir, spec);
+    return { jid, proc: null, dir, pid: 0 };
+  }
   const stdio: ("ignore" | "inherit" | number)[] =
     logFds === null ? ["ignore", "inherit", "inherit"] : ["ignore", logFds.stdoutFd, logFds.stderrFd];
-  const att = attemptEnv(db, jid);
   const opts = { cwd: payload.cwd === null ? undefined : payload.cwd, detached: true, env: jobEnv(jid, deadlineEnv(db, jid), att.attempt, att.maxAttempts), stdio };
   const win = process.platform === "win32";
   const proc =
@@ -278,14 +352,14 @@ function spawnRaw(db: Database, jid: number, owner: string, kind: string, payloa
   if (proc.pid === undefined || proc.pid === null) {
     // Spawn failed synchronously (bad cwd, permission): Python's Popen would have raised here.
     q.finish(db, jid, owner, "failed", "spawn failed");
-    return proc;
+    return { jid, proc, dir: null, pid: 0 };
   }
   q.setProc(db, jid, owner, proc.pid);
-  return proc;
+  return { jid, proc, dir: null, pid: proc.pid };
 }
 
-function killGroup(proc: cp.ChildProcess): void {
-  const pid = proc.pid;
+function killGroup(proc: cp.ChildProcess | null, known: number): void {
+  const pid = proc === null ? known : proc.pid;
   if (pid === undefined || pid === null || pid <= 1) {
     return;
   }
@@ -434,8 +508,17 @@ export async function run(): Promise<void> {
     }
     stopping = true;
     for (const r of running) {
-      r.proc.unref();
+      if (r.proc !== null) {
+        r.proc.unref();
+      } else {
+        q.handoffLease(db, r.jid, owner, HANDOFF_S);
+      }
       // Detached children keep their own process group; no kill: the job outlives the daemon.
+    }
+    for (const ra of runningAcp) {
+      if (ra.handle.proc === null) {
+        q.handoffLease(db, ra.jid, owner, HANDOFF_S);
+      }
     }
     completeDeferred(stopSignal, syncStop());
     // Backstop: if the loop does not reach the shutdown path in time, leave
@@ -459,6 +542,117 @@ export async function run(): Promise<void> {
       q.release(db, event); // D7 wake: released jobs are picked up by the claim loop
     }
   };
+
+  // A keeper-held command job: record the pid once the keeper started it, and
+  // settle the job when the keeper wrote the exit record. Returns true when
+  // the job is finished.
+  const settleHeld = (r: Running): boolean => {
+    const dir = r.dir;
+    if (dir === null) {
+      return true;
+    }
+    if (r.pid === 0) {
+      const st = readStarted(dir);
+      if (st !== null && st.pid > 1) {
+        r.pid = st.pid;
+        q.setProc(db, r.jid, owner, st.pid);
+      }
+    }
+    const ex = readExit(dir);
+    if (ex !== null) {
+      const failedStart = ex.error !== null;
+      const code = ex.code;
+      const note = failedStart ? "spawn failed: " + String(ex.error) : code === null ? (ex.signal === null ? null : "killed by " + ex.signal) : code === 0 ? null : "exit code " + String(code);
+      const ok = !failedStart && code === 0;
+      const event = q.finish(db, r.jid, owner, ok ? "done" : "failed", note, code);
+      if (event !== null) {
+        q.release(db, event);
+      }
+      removeRunDir(dir);
+      return true;
+    }
+    // The keeper and the process are both gone and nothing was recorded.
+    if (r.pid > 1 && !pidAlive(r.pid) && keeperAlive() === null) {
+      const event = q.finish(db, r.jid, owner, "failed", "the keeper was lost before the command's exit was recorded", null);
+      if (event !== null) {
+        q.release(db, event);
+      }
+      removeRunDir(dir);
+      return true;
+    }
+    return false;
+  };
+
+  // After a restart: take over the jobs the previous daemon left with the
+  // keeper, before the first reap could requeue them. Jobs whose run
+  // directory is missing were started by the direct lane and stay with the
+  // reaper, as before.
+  const adoptRuns = (): void => {
+    if (!keeperEnabled()) {
+      return;
+    }
+    const prefix = os.hostname() + ":";
+    for (const j of q.heldByOthers(db, owner)) {
+      if (!j.lease_owner.startsWith(prefix)) {
+        continue;
+      }
+      const dir = runDir(j.id, j.attempts);
+      if (!fs.existsSync(path.join(dir, "spawn.json"))) {
+        continue;
+      }
+      if (!q.adoptLease(db, j.id, j.lease_owner, owner)) {
+        continue;
+      }
+      if (j.kind === "acp") {
+        const stdoutPath = path.join(q.logsDir(), String(j.id) + "-" + String(j.attempts) + ".stdout.log");
+        const handle = adoptAcpRun(db, j.id, j.attempts, owner, acpPayloadOf(JSON.parse(j.payload) as q.Payload), stdoutPath);
+        if (handle === null) {
+          // The handshake had not reached the prompt: nothing to resume. Let
+          // the reaper kill the process group and requeue.
+          q.handoffLease(db, j.id, owner, -1);
+          continue;
+        }
+        runningAcp.push({ jid: j.id, handle, settled: false });
+      } else {
+        const st = readStarted(dir);
+        running.push({ jid: j.id, proc: null, dir, pid: st === null ? 0 : st.pid });
+        q.emit(db, j.id, "run_adopted", { attempt: j.attempts, owner: owner });
+      }
+      process.stderr.write("coordinate: adopted job " + String(j.id) + " from " + j.lease_owner + "\n");
+    }
+  };
+  try {
+    adoptRuns();
+  } catch (e) {
+    process.stderr.write("coordinate: adoption failed: " + (e instanceof Error ? e.message : String(e)) + "\n");
+  }
+
+  // Run directories of finished attempts are leftovers: remove them once the
+  // job is no longer running that attempt and the keeper has recorded the end
+  // (or a day has passed).
+  const sweepRuns = (): void => {
+    const now = Date.now() / 1000;
+    for (const dir of listRunDirs()) {
+      const m = /(\d+)-(\d+)$/.exec(dir);
+      if (m === null) {
+        continue;
+      }
+      const cur = q.runningAttempt(db, Number(m[1]));
+      if (cur !== null && cur === Number(m[2])) {
+        continue;
+      }
+      let age = 0;
+      try {
+        age = now - fs.statSync(dir).mtimeMs / 1000;
+      } catch {
+        continue;
+      }
+      if (readExit(dir) !== null || age > 86400) {
+        removeRunDir(dir);
+      }
+    }
+  };
+  let lastSweep = 0.0;
 
   // One turn of the claim loop: reap the timed out, settle the finished jobs,
   // heartbeat the leases, then claim and spawn up to the machine cap.
@@ -510,6 +704,13 @@ export async function run(): Promise<void> {
 
     for (let i = running.length - 1; i >= 0; i--) {
       const r = running[i];
+      if (r.proc === null) {
+        if (settleHeld(r)) {
+          running.splice(i, 1);
+          busy = true;
+        }
+        continue;
+      }
       // spawn errors: node emits "error"; a missing binary exits with code 127 via sh
       if (r.proc.exitCode !== null || r.proc.signalCode !== null || r.spawnErrored === true) {
         exitProc(r, r.proc.exitCode);
@@ -522,14 +723,20 @@ export async function run(): Promise<void> {
       for (let i = running.length - 1; i >= 0; i--) {
         const r = running[i];
         if (!q.heartbeat(db, r.jid, owner)) {
-          killGroup(r.proc);
+          // A keeper-held job lost its lease to the reaper or to another
+          // daemon, which already dealt with the process group.
+          if (r.proc !== null) {
+            killGroup(r.proc, 0);
+          }
           running.splice(i, 1);
         }
       }
       for (let i = runningAcp.length - 1; i >= 0; i--) {
         const ra = runningAcp[i];
         if (!q.heartbeat(db, ra.jid, owner)) {
-          killGroup(ra.handle.proc);
+          if (ra.handle.proc !== null) {
+            killGroup(ra.handle.proc, 0);
+          }
           runningAcp.splice(i, 1);
         }
       }
@@ -562,6 +769,11 @@ export async function run(): Promise<void> {
         q.maintainLeases(db, []);
       }
       lastReap = now;
+    }
+
+    if (now - lastSweep >= 60) {
+      sweepRuns();
+      lastSweep = now;
     }
 
     if (now - lastPrune >= pruneEvery) {
@@ -632,10 +844,10 @@ export async function run(): Promise<void> {
       }
       busy = true;
       try {
-        const proc = spawnJob(db, got.jid, owner, got.kind, got.payload, running, runningAcp);
-        if (got.kind !== "acp") {
+        const started = spawnJob(db, got.jid, owner, got.kind, got.payload, running, runningAcp);
+        if (started !== null) {
           // ACP jobs are tracked in runningAcp; their proc exit is not the completion signal.
-          running.push({ jid: got.jid, proc });
+          running.push(started);
         }
       } catch (e) {
         if (e instanceof Parked) {
