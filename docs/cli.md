@@ -1,5 +1,7 @@
 ---
 title: Command reference
+description: Every coordinate command, option and environment variable.
+image: https://coordinated.pages.dev/docs/assets/social.png
 ---
 
 # Command reference
@@ -10,44 +12,74 @@ coordinate <verb> [args]
 
 | Verb | What it does |
 | --- | --- |
-| `daemon` | Runs the claim loop on this machine. Singleton per DB: a second start is refused with `daemon already running (pid N)` on stderr and exit 1, unless the previous daemon's heartbeat row is stale (crashed without cleanup) |
-| `daemon restart` | Explicit upgrade handoff: spawns a replacement daemon from the current binary, then SIGTERMs the running one (replacement first, so the queue is never without a dispatcher). Safe at any time by the durability contract — running jobs detach and their sessions resume after requeue. Binary acquisition belongs to package managers (mise/brew) or `install.sh`; coordinate does not self-download. Implicit surface: a daemon running a compiled binary watches its own file and, when a package-manager swap changes it (stable across two checks), spawns its replacement and exits, so `mise upgrade` alone is enough. Opt out with `COORDINATE_NO_AUTO_UPGRADE=1`. Emits an `upgrade_detected` event |
-| `service install [--force]` | Installs a user-level service that runs `coordinate daemon` on login/boot. Linux: systemd user unit at `~/.config/systemd/user/coordinate.service`, enabled with `systemctl --user enable --now`. macOS: launchd plist at `~/Library/LaunchAgents/sh.coordinate.daemon.plist`, loaded with `launchctl bootstrap gui/$UID`. Windows is not supported yet; run `coordinate daemon` manually or from a scheduled task. The unit embeds the absolute path of the running binary plus the resolved `COORDINATE_DB` (if set), `COORDINATE_MACHINE`, `COORDINATE_CAP` and `PATH`, so the service survives PATH changes. Install is idempotent: re-running with an identical unit is a no-op, and an existing but differing unit requires `--force` to overwrite |
+| `daemon` | Runs the claim loop on this machine. Only one daemon can run per database. A second start fails with `daemon already running (pid N)` on stderr and exit 1, unless the previous daemon's heartbeat row is stale (crashed without cleanup) |
+| `daemon restart` | Starts a replacement daemon from the current binary, then stops the running one. See [Upgrades and restarts](#upgrades-and-restarts) |
+| `service install [--force]` | Installs a user service that starts the daemon. See [Run as a service](#run-as-a-service) |
 | `service uninstall` | Stops and removes the installed service unit |
-| `service status` | Reports installed, enabled and running state by asking the system manager (`systemctl --user is-enabled`/`is-active`, or `launchctl print`), never pgrep |
+| `service status` | Reports installed, enabled and running state by asking the system manager (`systemctl --user is-enabled`/`is-active`, or `launchctl print`) |
 | `doctor` | Prints a health report (version, DB, config, daemon liveness via the heartbeat row, queue stats); exits non-zero on failed checks |
 | `enqueue [options] -- <command...>` | Adds a job and prints its id |
 | `enqueue --acp <agent> --cwd <dir> --prompt <text>` | Adds an ACP agent-session job; the daemon spawns the agent and drives one turn |
 | `status [id]` | Shows one job as pretty-printed JSON with the payload decoded. Without an id it still prints the historical tab-separated rows |
 | `status --self` | Shows the job whose id is in `COORDINATE_JOB_ID` |
-| `jobs [--status a,b] [--kind a,b] [--search TEXT] [--sort id\|created\|priority\|status\|runtime] [--asc\|--desc] [--limit N] [--json] [--watch]` | Lists jobs as a human table by default. With `--json` it prints the canonical v1 machine records, one JSON object per line; that is the surface agents and scripts should read |
+| `jobs [--status a,b] [--kind a,b] [--search TEXT] [--sort id\|created\|priority\|status\|runtime] [--asc\|--desc] [--limit N] [--json] [--watch]` | Lists jobs as a human table by default. With `--json` it prints the canonical v1 machine records, one JSON object per line. Use this form in agents and scripts |
 | `stats` | Prints the job count per state as JSON |
 | `wait-on <id> <event>` | Parks a job until the event is released |
 | `release <event>` | Queues every job parked on the event |
 | `cancel <id>` | Cancels a job |
-| `dead retry <id>` / `dead retry --all` | Puts one failed or dead job back in the queue. `--all` requeues every one of them, including cancelled jobs, so it must be asked for explicitly |
-| `cap show` | Prints the effective machine cap, repo cap, running-job count and machine name as JSON. The machine name is the one the daemon recorded in the queue DB on claim, so it is the daemon's identity even when this CLI process has no `COORDINATE_MACHINE` in its env (the common case over ssh) |
-| `cap set --machine-cap N --repo-cap N [--force]` | Writes the runtime cap into the queue DB; the daemon re-reads it each claim, so raising the cap starts queued jobs with no daemon restart, and lowering it never interrupts running jobs (claims pause until the count drains). `--force` accepts a decrease below the current running count |
+| `dead retry <id>` / `dead retry --all` | Puts one failed or dead job back in the queue. `--all` requeues every one of them, including cancelled jobs, so you have to ask for it |
+| `cap show` | Prints the machine cap, repo cap, running-job count and machine name as JSON. The machine name is the one the daemon recorded in the queue DB on claim, so it is correct even when `COORDINATE_MACHINE` isn't set for this command, which is common over ssh |
+| `cap set --machine-cap N --repo-cap N [--force]` | Writes the runtime cap into the queue DB; the daemon reads it each time it claims a job. See [Caps](concepts.md#caps). `--force` accepts a decrease below the current running count |
 | `events [--follow] [--since ID] [--job ID] [--kind a,b] [--search TEXT]` | Prints the event log, or follows it. The filters are applied server-side |
 | `logs <id> [--attempt N] [--json] [--follow]` | Prints the captured output of the job's attempts. Without `--attempt` it prints the newest attempt's stdout and stderr files with a header; `--attempt N` reads that attempt, `--json` emits one machine record per attempt (paths and byte counts, no output), `--follow` tails new output |
 | `why <id> [--json]` | Explains the job's live state from the current rows: the state, the blockers (waiting event, saturated caps, spent budget), the next step and the log pointers. `--json` emits the machine record |
 | `health [--json]` | Emits one fixed summary object: daemon liveness, caps, per-state job counts, oldest queued age and slot usage. `--json` is the machine form (one JSON object); without it the same data prints as short lines |
-| `lease acquire <key> [--cost N] [--wait DUR] [--owner ID]` | Acquires units of a weighted semaphore key, waiting in a durable FIFO queue when the key is saturated. Prints the grant as JSON on stdout. Exit 3 on wait timeout, 4 when cancelled or ungrantable. No daemon needed |
-| `lease release <grant-id>` | Releases a grant early; the next FIFO waiter is drained immediately |
-| `lease refresh <grant-id>` | Extends a grant's TTL (holders heartbeat through this; unrefreshed leases expire after `COORDINATE_LEASE_S`) |
+| `lease acquire <key> [--cost N] [--wait DUR] [--owner ID]` | Acquires units of a weighted semaphore key, or waits in a first-in, first-out queue when the key is full. Prints the grant as JSON on stdout. Exit 3 on wait timeout, 4 when cancelled or ungrantable. No daemon needed |
+| `lease release <grant-id>` | Releases a grant early; the next waiter is considered immediately |
+| `lease refresh <grant-id>` | Extends a grant's TTL. Holders must refresh it, or it expires after `COORDINATE_LEASE_S` seconds |
 | `lease cancel <wait-id>` | Cancels a queued wait |
 | `lease list` / `lease waits` | Prints live leases or queued waits as NDJSON |
-| `run [--wait DUR] [--key KEY] [--cost N] -- <cmd...>` | Runs a command wrapped in a tool lease: classifies the binary against the same table the daemon uses, waits in the FIFO when the key is saturated, babysits the grant for the whole run and releases it at exit. Commands that match no heavy class pass through with no lease round-trip |
+| `run [--wait DUR] [--key KEY] [--cost N] [--fail-fast] [--label TEXT] -- <cmd...>` | Runs a command under a tool lease. It chooses the key from the same table as the daemon, waits when that key is full, refreshes the lease during the run and releases it at exit. Commands that don't match the table run without a lease |
 | `forward --exec <command> [--once] [--since ID] [--kinds a,b] [--cursor FILE]` | Runs a command for each event |
-| `tui` | Runs the interactive triage screen. One screen, keyboard only, over the same read model as `jobs`; needs a terminal on stdout and fails with a clear message when there is none |
+| `tui` | Opens the interactive [triage screen](#the-triage-screen). It needs a terminal |
 
 ## Watching dispatched jobs
 
-A job outlives the turn that enqueued it, so pair every dispatch with a wake-up: `forward --exec` reaches sinks on the same machine (a failed `--exec` stalls the cursor at that event — verify the sink works once), and for remote machines pull `stats`/`status` over ssh from a local watchdog rather than pushing (event sinks are not routable across environments). See `skills/coordinate/SKILL.md` for the full pattern.
+A job can keep running after the agent turn that enqueued it, so set up a way to hear when it finishes.
+
+- **On the same machine**, use `forward --exec`. Test the command once first, because a failed `--exec` holds the cursor at that event.
+- **On another machine**, run a local watchdog that checks `stats` or `status` over ssh. Event sinks can't send across environments.
+
+The [agent skill](https://github.com/espetro/coordinate/blob/main/skills/coordinate/SKILL.md) has the full pattern.
+
+## Upgrades and restarts
+
+Install new versions with mise, brew or `install.sh`. coordinate doesn't download its own updates.
+
+A daemon running a compiled binary watches that file. Once a changed file is stable across two checks, the daemon records an `upgrade_detected` event, starts its replacement and exits. Set `COORDINATE_NO_AUTO_UPGRADE=1` to turn this off. `coordinate daemon restart` does the same handoff on demand. Both start the replacement before the old daemon exits.
+
+Restart or upgrade when no jobs are running. Queued and parked jobs aren't affected, but a restart can interrupt running ones:
+
+- The old daemon leaves its running jobs alive, but their leases stop being renewed. When a lease expires, the new daemon kills what's left of that attempt.
+- The job then runs again if it has attempts left. Otherwise it becomes `dead`, so a running job with `--max-attempts 1` can't recover by itself. A job past its deadline becomes `timed_out`.
+- Commands start again from the beginning. ACP jobs try to load their saved session, but may repeat a turn.
+
+## Run as a service
+
+`coordinate service install` sets up a user service that runs `coordinate daemon`.
+
+| System | Service | Loaded with |
+| --- | --- | --- |
+| Linux | systemd user unit at `~/.config/systemd/user/coordinate.service` | `systemctl --user enable --now` |
+| macOS | launchd plist at `~/Library/LaunchAgents/sh.coordinate.daemon.plist` | `launchctl bootstrap gui/$UID` |
+
+On Windows, run `coordinate daemon` yourself or from a scheduled task.
+
+The service file stores the binary's absolute path, `COORDINATE_MACHINE`, `COORDINATE_CAP`, `PATH` and, if set, `COORDINATE_DB`. Later changes to your shell's `PATH` don't affect it. Running the install again does nothing if the file is identical. If it differs, pass `--force` to overwrite it.
 
 ## Job output capture
 
-The daemon captures every cmd attempt's stdout and stderr into files under the coordinate state directory, next to the queue DB: `logs/<job>-<attempt>.stdout.log` and `logs/<job>-<attempt>.stderr.log`. The durable `job_logs` table links job, attempt and the paths. ACP jobs keep stdout for the protocol stream; only their stderr is captured.
+The daemon captures every cmd attempt's stdout and stderr into files under the coordinate state directory, next to the queue DB: `logs/<job>-<attempt>.stdout.log` and `logs/<job>-<attempt>.stderr.log`. The `job_logs` table links each job and attempt to those files. ACP jobs use stdout for the protocol, so only their stderr is captured.
 
 ```sh
 coordinate logs 7                  # the newest attempt's output
@@ -56,11 +88,11 @@ coordinate logs 7 --json | jq -c '[.attempt,.stdout_bytes,.stderr_bytes]'
 coordinate why 7                   # state, blockers, next step, log pointers
 ```
 
-Capture is best effort: when the state directory is not writable the job still runs and its output stays with the daemon's own streams, as before. Full-text log search is `rg` over these files; `--search` on jobs and events stays metadata search.
+If the state directory isn't writable, the job still runs and its output goes to the daemon's own streams. Use `rg` to search these files. `--search` on jobs and events only searches metadata.
 
 ## Machine output
 
-`coordinate jobs --json` prints one v1 record per line, so `jq` and `while read` consume it directly. The payload is decoded once (an object, not a string with JSON inside) and timestamps stay epoch seconds. The full field list and the query semantics are in [Machine output schema](machine-schema.md). Without `--json` the same query renders as a human table (id, state, age, attempts, priority, waiting-on, truncated command); the table is presentation only and not the machine contract.
+`coordinate jobs --json` prints one v1 record per line, ready for `jq` or `while read`. The payload is an object, and timestamps are epoch seconds. For every field and filter, see [Machine output schema](machine-schema.md). Without `--json` the same query renders as a human table (id, state, age, attempts, priority, waiting-on, truncated command). The table layout can change, so use `--json` in scripts.
 
 ```sh
 coordinate jobs --json --status queued,running --sort priority --limit 20 | jq -c '[.id,.status,.payload.cmd]'
@@ -69,7 +101,7 @@ coordinate jobs --watch       # repaint the human table every second; Ctrl-C exi
 
 ## The triage screen
 
-`coordinate tui` is a small interactive triage UI over the shared read model. It renders the same table as `coordinate jobs`, reads the same `jobs --json` records for the details and mutates through the same queue operations as the CLI verbs, so the emitted events are identical to the CLI's. It fails with `tui: stdout is not a terminal; use coordinate jobs (or jobs --json) instead` when stdout is not a TTY, so escape sequences never reach a pipe.
+`coordinate tui` shows the same table and job details as `coordinate jobs`. Its actions use the same queue operations as the CLI and record the same events. It's keyboard only and fails with `tui: stdout is not a terminal; use coordinate jobs (or jobs --json) instead` when stdout isn't a terminal.
 
 | Key | Action |
 | --- | --- |
@@ -84,28 +116,32 @@ coordinate jobs --watch       # repaint the human table every second; Ctrl-C exi
 | `e` | Prompt for an event name and release it (the same as `coordinate release EVENT`) |
 | `q` or Ctrl-C | Quit |
 
-The screen repaints about once a second. Scripting stays on `jobs --json` and `events`; the TUI is not the scripting surface.
+The screen updates about once a second. For scripts, use `jobs --json` and `events`.
 
 ## TUI hooks
 
-Hooks are external commands only, configured under `[tui]` in `config.toml`. Any key not otherwise bound becomes a hook key: pressing it runs the named command with the selected job's v1 JSON on stdin. Inside the command string, `{id}`, `{cwd}`, `{repo}` and `{status}` are substituted with the shell-quoted job fields, so a value containing spaces or quotes cannot change the command's word structure.
+Hooks let you run your own commands from the triage screen. Assign one to any unused key under `[tui]` in `config.toml`. Pressing that key runs the named command with the selected job's v1 JSON on stdin. Inside the command string, `{id}`, `{cwd}`, `{repo}` and `{status}` are substituted with the shell-quoted job fields.
 
 ```toml
 [tui]
 w = "codex open {id} --cwd {cwd}"
 ```
 
-The hook inherits the terminal, its stderr lands in the TUI's status line (first 400 characters, with the exit code), and each invocation gets a 30s timeout. There is no plugin loader and no in-process API: foreign code always runs in its own process, the same boundary `forward --exec` uses.
+The hook can use the terminal and has 30 seconds to finish. The status line shows its exit code and the first 400 characters of stderr. Like `forward --exec` commands, hooks run in their own process.
 
 ## Tool and resource leases
 
-`lease` is the generalized concurrency primitive behind `--slot` (design: `.agents/docs/surfaces-design.md`). Keys are weighted semaphores: `[slots]` in `config.toml` sets the unit limit per key (`"tool:vitest:*" = 4` covers every project), a grant costs `--cost` units, and at most the limit is ever granted at once. Jobs and ordinary processes share one accounting space, so an interactive session can meter heavy tool runs against the same keys the queue uses.
+A lease limits how many heavy tools run at once. Set the unit limit for each key under `[slots]` in `config.toml`. For example, `"tool:vitest:*" = 4` covers every project. Each grant uses `--cost` units. Jobs and interactive sessions share the same limits. The [design notes](https://github.com/espetro/coordinate/blob/main/.agents/docs/surfaces-design.md) explain how leases relate to `--slot`.
 
 ```
 coordinate lease acquire tool:vitest:myproject --cost 2 --wait 60s
 ```
 
-The acquirer polls the database itself, so grants work with no daemon running; a running daemon additionally drains waiters in the background. When capacity is saturated the wait is durable and FIFO: every waiter is eventually granted, in order, unless it times out (`--wait`), is cancelled (`lease cancel`) or its owner dies. The owner defaults to the parent process of the CLI call — keep the calling shim or shell alive for the duration of the tool run, or pass `--owner` explicitly. Dead owners are reaped: their leases are released and their waits cancelled, so a killed tool run can never wedge capacity. The final backstop is the lease TTL.
+`lease acquire` checks the database itself, so it works without a daemon. A running daemon also grants waiting leases in the background.
+
+When a key is full, requests wait in order. The wait is saved in the database and ends when the lease is granted, `--wait` runs out, someone runs `lease cancel` or the owner exits.
+
+By default, the owner is the process that called the CLI. Keep that shell or wrapper running while the tool runs, or pass `--owner`. When an owner exits, coordinate releases its leases and cancels its waits. A lease that isn't refreshed also expires.
 
 ## enqueue options
 
@@ -125,7 +161,7 @@ The acquirer polls the database itself, so grants work with no daemon running; a
 
 ## Sessions, seats and drift
 
-`audit` is the ground truth on which resident agent sessions the device actually admitted. It walks the process table and classifies every agent process from structured state (process group, parent chain, lease rows), never from output parsing:
+`audit` looks for running agent processes and shows whether each has a job or seat. It classifies the processes it recognizes by process group, parent processes and leases:
 
 | Class | Meaning |
 | --- | --- |
@@ -138,20 +174,20 @@ The acquirer polls the database itself, so grants work with no daemon running; a
 ```
 coordinate audit                # human table plus a summary line
 coordinate audit --json         # one record per row, then a summary object
-coordinate audit --drift-only   # only the sessions nobody admitted
+coordinate audit --drift-only   # only sessions without a job or seat
 ```
 
-The audit is report-only: it never signals a process and never changes a lease. `unseated-t3` and `ad-hoc` are the drift classes.
+`unseated-t3` and `ad-hoc` count as drift. The audit only reports them. It doesn't stop processes or change leases.
 
-Under `[observability] mode = "full"` in `config.toml` the daemon runs the audit itself every lease TTL and emits a `session_drift` event when the drift set changes. The default mode is `queue-only`: coordinate records only what it admitted, and the daemon does not audit. `COORDINATE_OBSERVABILITY=full` enables full mode for one run.
+With `[observability] mode = "full"` in `config.toml`, the daemon runs the audit once per lease period and records a `session_drift` event when the results change. The default, `queue-only`, leaves the audit off. To use full mode for one daemon run, set `COORDINATE_OBSERVABILITY=full`.
 
-A seat is a lease on the device budget (`machine:<name>`), so seats and queued jobs compete for the same capacity:
+A seat is a lease on the machine's capacity (`machine:<name>`), which it shares with queued jobs:
 
 ```
 coordinate run --key machine:laptop --cost 1 --fail-fast --label "t3:<thread>" -- devin acp
 ```
 
-`--fail-fast` exits 4 with `{"error":"seat_unavailable"}` instead of queueing when the budget is full, which is what the T3 provider wrapper (`scripts/coordinate-seat`) needs: a provider that cannot get a seat should fail its start, not hang. `--label` records what the seat is for. The wrapper is installed by `scripts/coordinate-seat-install`, which writes a marker file under the state directory.
+`--fail-fast` exits 4 with `{"error":"seat_unavailable"}` when the machine is full. The T3 provider wrapper, `scripts/coordinate-seat`, uses it so a session that can't get a seat fails straight away. `--label` records what the seat is for. `scripts/coordinate-seat-install` sets up the wrapper and writes a marker file in the state directory.
 
 ## Environment
 
@@ -167,4 +203,12 @@ coordinate run --key machine:laptop --cost 1 --fail-fast --label "t3:<thread>" -
 
 ## ACP agent sessions
 
-`enqueue --acp` stores the agent, cwd, prompt and registry in an `acp` job. The daemon resolves the agent in the registry, spawns it detached with stdin/stdout pipes, and speaks Agent Client Protocol JSON-RPC 2.0 (ndjson): `initialize`, then `session/new` on the first attempt, `session/load` on every later one, then one `session/prompt` turn. The `sessionId` is persisted into the job payload the moment it exists, so a daemon that dies mid-turn and restarts resumes the SAME session instead of starting fresh. The job finishes `done` when the turn ends with `stopReason: end_turn`, `failed` otherwise. Timecap expiry sends `session/cancel` before the kill. Real-agent runs are exercised by the gated test (`COORDINATE_ACP_REAL=1`, `COORDINATE_ACP_REAL_AGENT='{"command":...,"args":[...]}'`); the default suite uses the stub agent in `test/fixtures/stub_acp_agent.mjs`.
+`enqueue --acp` stores the agent, working directory, prompt and registry in an `acp` job. The daemon finds the agent in the registry, starts it as a detached process and talks to it over stdin and stdout. It uses the Agent Client Protocol: JSON-RPC 2.0 as newline-delimited JSON.
+
+1. It sends `initialize`.
+2. It sends `session/new` on the first attempt, or `session/load` on later ones.
+3. It sends one `session/prompt` turn.
+
+The daemon saves the `sessionId` in the job payload as soon as it has one. If the daemon stops during a turn, the next attempt loads that session.
+
+The job becomes `done` when the turn ends with `stopReason: end_turn`, and `failed` otherwise. When time runs out, the daemon sends `session/cancel` before it kills the process.

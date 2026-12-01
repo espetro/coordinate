@@ -1,21 +1,23 @@
 ---
 title: Machine output schema
+description: The v1 JSON records that coordinate prints for scripts and agents.
+image: https://coordinated.pages.dev/docs/assets/social.png
 ---
 
 # Machine output schema
 
 coordinate's machine output is newline-delimited JSON. This page is the published contract for the v1 records. Additive fields are allowed within v1; renames and type changes require a new version number.
 
-The human table printed by `coordinate jobs` without `--json` is presentation only: it is explicitly **not the machine contract**. Its columns, truncation and age formats can change at any time without a version bump. Scripts and agents must read `coordinate jobs --json`. The historical no-id `coordinate status` output remains tab-separated for compatibility and is not the machine contract either.
+The human table printed by `coordinate jobs` without `--json` is **outside this contract**. Its columns, truncation and age formats can change without a new version. Scripts and agents must read `coordinate jobs --json`. Without an id, `coordinate status` still prints tab-separated rows for compatibility. Those rows are also outside the contract.
 
 ## Rules
 
-1. Collection queries (`coordinate jobs --json`) emit one JSON object per line, so `jq`, `while read` and line-oriented consumers work without a special parser.
+1. Collection queries (`coordinate jobs --json`) emit one JSON object per line.
 2. Single-object queries (`coordinate status ID`) emit one JSON document.
-3. Nested JSON is decoded once. A job's `payload` is an object in machine output, never a string containing JSON.
+3. Nested JSON is decoded once. A job's `payload` is an object in machine output.
 4. stdout in machine mode contains data only. Warnings and progress go to stderr.
-5. Timestamps are epoch seconds as numbers. Human renderers derive relative or ISO forms; machine records do not duplicate both.
-6. Direct SQLite access is an unsupported escape hatch, not a public API.
+5. Timestamps are epoch seconds as numbers. Human output converts them to relative or ISO times.
+6. Reading the SQLite database directly is unsupported.
 
 ## Job record (v1)
 
@@ -50,7 +52,7 @@ The human table printed by `coordinate jobs` without `--json` is presentation on
 
 ## Event record
 
-`coordinate events` emits one record per line. The shape predates the versioning rule and stays as-is for compatibility: `{id, ts, job_id, kind, data}`, where `data` is the decoded kind-specific object:
+`coordinate events` emits one record per line. This format is older than the versioning rule and is kept for compatibility: `{id, ts, job_id, kind, data}`, where `data` is the decoded kind-specific object:
 
 | Kind | `data` fields |
 | --- | --- |
@@ -67,7 +69,7 @@ Events carry no raw prompts and no raw job output.
 
 ## Log record
 
-The daemon captures each cmd attempt's stdout and stderr into files under the coordinate state directory and records the paths in the durable `job_logs` table (`job_id`, `attempt`, `stdout_path`, `stderr_path`, `created_at`). ACP jobs capture stderr only: their stdout carries the protocol stream.
+The daemon captures each cmd attempt's stdout and stderr into files under the coordinate state directory and records the paths in the `job_logs` table (`job_id`, `attempt`, `stdout_path`, `stderr_path`, `created_at`). ACP jobs capture stderr only: their stdout carries the protocol stream.
 
 `coordinate logs ID --json` emits one record for each selected attempt. Without `--attempt` the newest attempt is selected; `--attempt N` selects that attempt:
 
@@ -82,11 +84,11 @@ The daemon captures each cmd attempt's stdout and stderr into files under the co
 | `stderr_bytes` | number | Size of the stderr file in bytes |
 | `created_at` | number | When the attempt started, epoch seconds |
 
-The record carries paths and sizes, never the output itself. A terminal event's `data.logs` points at the same two files.
+The record contains paths and sizes without the output. A terminal event's `data.logs` points at the same two files.
 
 ## Why record
 
-`coordinate why ID --json` emits one object that explains the job from the live rows, not from its history:
+`coordinate why ID --json` emits one object that explains the job's current state from the live rows:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -102,7 +104,7 @@ The record carries paths and sizes, never the output itself. A terminal event's 
 
 ## Health record
 
-`coordinate health --json` emits exactly one object with a fixed shape, whatever the queue holds:
+`coordinate health --json` emits exactly one object with a fixed set of fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -134,4 +136,4 @@ The record carries paths and sizes, never the output itself. A terminal event's 
 
 `coordinate logs` accepts `--attempt N`, `--json` and `--follow`. `coordinate why` accepts `--json`. `coordinate health` accepts `--json`, which is the machine form.
 
-Search is metadata search, not log search. Once per-job logs exist, `rg` over the log files is the right tool for full-text search.
+`--search` covers metadata only. To search job output, use `rg` on the log files. `coordinate logs ID --json` prints their paths.
