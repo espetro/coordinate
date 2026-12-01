@@ -3,10 +3,13 @@
 // installs never overwrite a mapped binary in place, so the macOS SIGKILL
 // gotcha does not exist there) or to install.sh for curl-pipe users.
 // The handoff is just start-the-new + stop-the-old, with no coordination. The
-// queue survives it, but running jobs do not carry on: the new daemon cannot
-// re-adopt them, so when their leases expire it kills their process groups and
-// requeues those with attempts left (ACP jobs resume their session). A job with
-// no attempt left becomes dead. Restart when no job is running.
+// queue survives it. Jobs that the keeper holds (the default) survive it too:
+// the new daemon adopts them and the job finishes in the same attempt. Jobs of
+// the direct lane (COORDINATE_NO_KEEPER=1, or a failed keeper start) do not
+// carry on: when their leases expire the new daemon kills their process groups
+// and requeues those with attempts left (ACP jobs resume their session). A job
+// with no attempt left becomes dead. Under a service manager the daemon exits
+// with a non-zero status and the manager starts the new binary.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -23,6 +26,19 @@ export function pidAlive(pid: number): boolean {
     return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
+
+// True when a service manager supervises this process: systemd sets
+// INVOCATION_ID, and the launchd label is passed as XPC_SERVICE_NAME. The
+// manager restarts a daemon that exits non-zero, so a managed daemon hands off
+// to it instead of spawning an unsupervised replacement.
+export function serviceManaged(): boolean {
+  const xpc = process.env["XPC_SERVICE_NAME"];
+  return (process.env["INVOCATION_ID"] ?? "") !== "" || (xpc !== undefined && xpc.startsWith("sh.coordinate"));
+}
+
+// The exit status a managed daemon uses after it noticed a new binary
+// (EX_TEMPFAIL). Both managers restart a daemon that exits with it.
+export const UPGRADE_EXIT_CODE = 75;
 
 // Spawn a detached daemon running the binary at `bin` and return its pid.
 export function spawnDaemon(bin: string): number | null {

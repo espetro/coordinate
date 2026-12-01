@@ -502,6 +502,7 @@ export async function run(): Promise<void> {
   const stopSignal = makeDeferredUnsafe<"stop">();
   let stopping = false;
   let shutdownTimer: ReturnType<typeof setTimeout> | null = null;
+  let exitStatus = 0;
   const stop = (): void => {
     if (stopping) {
       return;
@@ -527,7 +528,7 @@ export async function run(): Promise<void> {
     // WAL and the next start reaps the expired leases.
     shutdownTimer = setTimeout(() => {
       process.stderr.write("coordinate: shutdown exceeded " + String(SHUTDOWN_BUDGET_MS) + "ms, exiting\n");
-      process.exit(0);
+      process.exit(exitStatus);
     }, SHUTDOWN_BUDGET_MS);
   };
   process.on("SIGTERM", stop);
@@ -751,7 +752,13 @@ export async function run(): Promise<void> {
             // Stable across two checks: the swap is complete. Hand off.
             q.emit(db, null, "upgrade_detected", { bin: selfBin, pid: process.pid });
             process.stderr.write("coordinate: binary changed on disk, spawning replacement daemon\n");
-            up.spawnDaemon(selfBin);
+            if (up.serviceManaged()) {
+              // The service manager restarts a daemon that exits non-zero, with
+              // the new binary. A replacement spawned here would be unsupervised.
+              exitStatus = up.UPGRADE_EXIT_CODE;
+            } else {
+              up.spawnDaemon(selfBin);
+            }
             stop();
           } else {
             fpPending = fpNow;
@@ -910,5 +917,8 @@ export async function run(): Promise<void> {
   if (shutdownTimer !== null) {
     clearTimeout(shutdownTimer);
     shutdownTimer = null;
+  }
+  if (exitStatus !== 0) {
+    process.exit(exitStatus);
   }
 }

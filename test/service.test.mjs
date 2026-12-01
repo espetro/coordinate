@@ -21,6 +21,8 @@ test("systemd unit embeds absolute binary, daemon verb and resolved env", () => 
   assert.match(unit, /Environment=COORDINATE_CAP="4"/);
   assert.match(unit, /Environment=PATH="\/usr\/bin:\/home\/me\/bin"/);
   assert.match(unit, /Restart=on-failure/);
+  // a restart ends the daemon only, not the keeper or the jobs it holds
+  assert.match(unit, /KillMode=process/);
   // no bare `coordinate` ExecStart that would break on PATH changes
   assert.ok(!unit.includes("ExecStart=coordinate"));
 });
@@ -72,4 +74,9 @@ test("unit paths land under the per-platform user directories", () => {
 
 test("binaryPath returns an absolute path", () => {
   assert.ok(svc.binaryPath().startsWith("/"));
+});
+
+test("launchd plist leaves the keeper and its jobs running when the daemon stops", () => {
+  const plist = svc.renderLaunchdPlist("/opt/bin/coordinate", { db: null, machine: null, cap: null, pathValue: "/usr/bin" });
+  assert.match(plist, /<key>AbandonProcessGroup<\/key><true\/>/);
 });

@@ -77,6 +77,9 @@ export function renderSystemdUnit(bin: string, e: ServiceEnv): string {
   lines.push("Environment=PATH=" + quoteSystemd(e.pathValue));
   lines.push("Restart=on-failure");
   lines.push("RestartSec=5");
+  // Stopping or restarting the unit ends only the daemon. The keeper and the
+  // jobs it holds stay up, so a restart does not interrupt running work.
+  lines.push("KillMode=process");
   lines.push("");
   lines.push("[Install]");
   lines.push("WantedBy=default.target");
@@ -120,6 +123,9 @@ export function renderLaunchdPlist(bin: string, e: ServiceEnv): string {
     "  </dict>\n" +
     "  <key>RunAtLoad</key><true/>\n" +
     "  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n" +
+    // launchd otherwise kills every process in the job's group when the daemon
+    // stops, which would end the keeper and the jobs it holds.
+    "  <key>AbandonProcessGroup</key><true/>\n" +
     "  <key>StandardOutPath</key><string>" + xmlEscape(path.join(os.homedir(), ".local", "state", "coordinate", "daemon.log")) + "</string>\n" +
     "  <key>StandardErrorPath</key><string>" + xmlEscape(path.join(os.homedir(), ".local", "state", "coordinate", "daemon.log")) + "</string>\n" +
     "</dict>\n" +
