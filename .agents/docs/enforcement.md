@@ -13,7 +13,8 @@ Agent CLIs that support PreToolUse hooks (Claude Code, devin, others with a sett
 - Deterministic for hook-supporting CLIs: the command is refused at the tool-call boundary, not "asked politely".
 - Reproducible: one file, JSON-on-stdin contract, no daemon. `COORDINATE_GUARD=warn|block|off`.
 - Gap: only covers CLIs with hooks, and only their shell-tool spawns. A provider that launches agents in-process (T3 `delegate_task`, ACP) never touches a shell command and is unaffected. The bypass catalog in the research doc measured 8 misses in 12 commands for shell spawns alone; command-string matching is unwinnable.
-- **Correction (2026-11-29): the guard is not installed in any CLI.** The earlier claim of warn mode in devin hooks on kinosmac was wrong: devin's `PreToolUse` runs orca and `block-deployment-approvals.py` only. The guard remains unwired.
+- **Correction (2026-11-29): the guard was not installed in any CLI.** The earlier claim of warn mode in devin hooks on kinosmac was wrong: devin's `PreToolUse` ran orca and `block-deployment-approvals.py` only.
+- **Update (2026-11-30): installed on kinosmac in block mode** via `coordinate-guard-install`, which appends a `PreToolUse` entry (matcher `Bash` for Claude Code, `exec` for devin) pointing at `~/.local/bin/coordinate-guard`. `--mode warn` writes `COORDINATE_GUARD=warn` into the hook command for soak; `--uninstall` removes only guard entries. Guard smoke tests: direct `claude -p`, `devin acp`, `t3 thread start`, nested `bash -c` all block; mentions in strings/heredocs/enqueue args pass; `COORDINATE_JOB_ID` bypasses.
 - Repurposed per seats-audit-design.md section 6: hooks are the explanation layer (capacity denial with a readable message), not the enforcement layer. The enforcement layer is the seat wrapper.
 
 ## Layer 1.5: seat at the spawner (recommended, 2026-11-29)
@@ -37,7 +38,7 @@ macOS `sandbox-exec` seatbelt profiles or Linux cgroups can bound a spawned agen
 
 | Device | Daemon | Cap | Guard | Seat wrapper | Audit |
 |---|---|---|---|---|---|
-| kinosmac | tmux `coordinate` (0.3.0) | 6 (stored in the queue DB) | not installed | installed 2026-11-30: `coordinate-seat-install` writes per-provider shims into `~/.local/state/coordinate/t3-shims/` and points `providerInstances.*.config.commandPath`/`binaryPath` at them; verified live, a claudeAgent delegate classified `seated` | available, tick off (`observability: queue-only`) |
+| kinosmac | tmux `coordinate` (0.3.0) | 6 (stored in the queue DB) | installed 2026-11-30 block mode via `coordinate-guard-install` (claude `Bash`, devin `exec` matchers) | installed 2026-11-30: `coordinate-seat-install` writes per-provider shims into `~/.local/state/coordinate/t3-shims/` and points `providerInstances.*.config.commandPath`/`binaryPath` at them; verified live, a claudeAgent delegate classified `seated` | available, tick off (`observability: queue-only`) |
 | ovhcloud VPS | systemd user unit `coordinate.service`, `COORDINATE_MACHINE=vps` | 8 (stored in the queue DB) | not installed | not installed | available, tick off |
 
 Seat coverage on kinosmac (verified against t3 0.1.10): acpRegistry providers via `commandPath` (maki, kimi, agy, devin), codex driver and claudeAgent/opencode via `binaryPath`. Sessions already running when the shims landed stay `unseated-t3` until their next spawn; `coordinate audit` is the drift report. antigravity has no known launch key and was skipped.

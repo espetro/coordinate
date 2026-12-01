@@ -1,0 +1,135 @@
+#!/bin/sh
+# coordinate-guard-install: wire the coordinate-guard PreToolUse hook into
+# agent CLIs that support hooks, so agent sessions cannot spawn other agent
+# CLIs outside the coordinate queue.
+#
+# Targets (auto-detected, override with --targets):
+#   claude  $HOME/.claude/settings.json           matcher "Bash"
+#   devin   $XDG_CONFIG_HOME/devin/config.json    matcher "exec"
+#           (COORDINATE_CLAUDE_SETTINGS / COORDINATE_DEVIN_CONFIG override paths)
+#
+# The hook entry is appended to hooks.PreToolUse; existing entries are never
+# touched. Idempotent: an entry whose command mentions coordinate-guard is
+# skipped. --uninstall removes only those entries.
+#
+# Usage: coordinate-guard-install [--dry-run] [--targets claude,devin]
+#        [--mode warn|block] [--uninstall]
+# --mode warn writes "COORDINATE_GUARD=warn <guard>" as the hook command so the
+# guard annotates instead of blocking; the guard's own default is block.
+set -eu
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+GUARD="${COORDINATE_GUARD_BIN:-$SELF_DIR/coordinate-guard}"
+if [ ! -f "$GUARD" ]; then
+  GUARD="$(command -v coordinate-guard 2>/dev/null || true)"
+fi
+if [ -z "$GUARD" ] || [ ! -f "$GUARD" ]; then
+  echo "coordinate-guard-install: coordinate-guard not found next to this script or on PATH" >&2
+  exit 1
+fi
+chmod +x "$GUARD" 2>/dev/null || true
+
+DRY_RUN=0
+UNINSTALL=0
+TARGETS=""
+MODE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --targets) shift; TARGETS="$1"; shift ;;
+    --mode) shift; MODE="$1"; shift ;;
+    *) echo "coordinate-guard-install: unknown argument $1" >&2; exit 1 ;;
+  esac
+done
+
+XDG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+export GUARD TARGETS MODE DRY_RUN UNINSTALL
+export CLAUDE_SETTINGS="${COORDINATE_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
+export DEVIN_CONFIG="${COORDINATE_DEVIN_CONFIG:-$XDG_CONFIG/devin/config.json}"
+
+python3 - <<'EOF'
+import json, os, sys
+
+guard = os.environ["GUARD"]
+targets_arg = os.environ.get("TARGETS", "")
+wanted = set(targets_arg.split(",")) if targets_arg else {"claude", "devin"}
+mode = os.environ.get("MODE", "")
+dry_run = os.environ.get("DRY_RUN") == "1"
+uninstall = os.environ.get("UNINSTALL") == "1"
+
+if mode == "warn":
+    command = "COORDINATE_GUARD=warn " + guard
+elif mode == "block" or mode == "":
+    command = guard
+else:
+    print("coordinate-guard-install: --mode must be warn or block", file=sys.stderr)
+    sys.exit(1)
+
+SPECS = {
+    "claude": {
+        "path": os.environ["CLAUDE_SETTINGS"],
+        "matcher": "Bash",
+    },
+    "devin": {
+        "path": os.environ["DEVIN_CONFIG"],
+        "matcher": "exec",
+    },
+}
+
+def hook_entries(data):
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return None
+    return hooks.get("PreToolUse")
+
+def has_guard(entry):
+    for h in entry.get("hooks") or []:
+        if "coordinate-guard" in str(h.get("command", "")):
+            return True
+    return False
+
+results = {}
+for name, spec in SPECS.items():
+    if name not in wanted:
+        continue
+    path = spec["path"]
+    if not os.path.isfile(path):
+        results[name] = {"path": path, "status": "missing-config"}
+        continue
+    with open(path) as f:
+        data = json.load(f)
+    entries = hook_entries(data)
+    if entries is None:
+        results[name] = {"path": path, "status": "no-hooks-section"}
+        continue
+    if not isinstance(entries, list):
+        results[name] = {"path": path, "status": "unexpected-shape"}
+        continue
+
+    if uninstall:
+        kept = [e for e in entries if not (isinstance(e, dict) and has_guard(e))]
+        removed = len(entries) - len(kept)
+        if removed and not dry_run:
+            data.setdefault("hooks", {})["PreToolUse"] = kept
+            with open(path, "w") as f:
+                json.dump(data, f, indent=2)
+        results[name] = {"path": path, "status": "uninstalled" if removed else "not-installed", "removed": removed}
+        continue
+
+    if any(isinstance(e, dict) and has_guard(e) for e in entries):
+        results[name] = {"path": path, "status": "already-installed"}
+        continue
+
+    entry = {
+        "matcher": spec["matcher"],
+        "hooks": [{"type": "command", "command": command, "timeout": 10}],
+    }
+    if not dry_run:
+        entries.append(entry)
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2)
+    results[name] = {"path": path, "status": "installed" if not dry_run else "would-install", "matcher": spec["matcher"], "command": command}
+
+print(json.dumps({"dry_run": dry_run, "uninstall": uninstall, "results": results}, indent=2))
+EOF
