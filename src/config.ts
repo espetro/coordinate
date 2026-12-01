@@ -605,6 +605,39 @@ export function acpPermission(): string {
   return raw;
 }
 
+// [retention] ttl from config.toml: how long finished jobs, events and logs are
+// kept, in seconds. 30 days unless set; "off" (or 0) keeps everything.
+export const DEFAULT_RETENTION_S = 30 * 86400;
+
+export function retentionTtlS(): number {
+  const cf = readConfig();
+  if (cf === null) {
+    return DEFAULT_RETENTION_S;
+  }
+  const retention = section(cf, "retention");
+  const raw = retention["ttl"];
+  if (raw === undefined || raw === null) {
+    return DEFAULT_RETENTION_S;
+  }
+  const bad = 'retention.ttl must be a duration such as "30d" or "off", got ' + JSON.stringify(raw);
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0) {
+      throw new ConfigError(cf.file, lineOf(cf, "retention.ttl"), bad);
+    }
+    return raw;
+  }
+  if (typeof raw === "string") {
+    if (raw === "off") {
+      return 0;
+    }
+    const secs = parseDurationSecs(raw);
+    if (secs !== null) {
+      return secs;
+    }
+  }
+  throw new ConfigError(cf.file, lineOf(cf, "retention.ttl"), bad);
+}
+
 // [defaults] max_runtime from config.toml, so no job is unbounded unless capped at 0.
 export function defaultMaxRuntimeS(): number {
   const cf = readConfig();
@@ -645,6 +678,7 @@ export function validateConfig(): void {
   agingConfig();
   observabilityMode();
   acpPermission();
+  retentionTtlS();
 }
 
 // [scheduler] aging configuration: priority aging for the claim order.

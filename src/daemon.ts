@@ -10,12 +10,13 @@ import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { dbPath } from "./env.ts";
+import { dbPath, env } from "./env.ts";
 import { Database } from "@cutils/sqlite";
 import * as q from "./queue.ts";
 import type { AcpHandle } from "./acp.ts";
 import { acpOutcomeNote, acpPayloadOf, startAcpJob } from "./acp.ts";
-import { ConfigError, observabilityFull, slotLimit, validateConfig } from "./config.ts";
+import { ConfigError, observabilityFull, retentionTtlS, slotLimit, validateConfig } from "./config.ts";
+import { PRUNE_INTERVAL_S, prune, prunedAnything } from "./retention.ts";
 import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
 import * as up from "./upgrade.ts";
 import { classify, driftRows, listProcs } from "./audit.ts";
@@ -377,6 +378,10 @@ export async function run(): Promise<void> {
   let lastHb = 0.0;
   let lastReap = 0.0;
   let lastAudit = 0.0;
+  // The first retention pass waits one interval, so a fresh install or upgrade
+  // leaves time to set [retention] ttl before anything is deleted.
+  const pruneEvery = Number(env("PRUNE_INTERVAL_S") ?? String(PRUNE_INTERVAL_S));
+  let lastPrune = Date.now() / 1000;
   // The pids the last audit saw as drift, so the tick only emits an event when
   // the set changes. A session that stays unseated is reported once, not on
   // every tick (event noise is how a drift signal gets ignored).
@@ -541,6 +546,22 @@ export async function run(): Promise<void> {
         q.maintainLeases(db, []);
       }
       lastReap = now;
+    }
+
+    if (now - lastPrune >= pruneEvery) {
+      try {
+        const ttl = retentionTtlS();
+        if (ttl > 0) {
+          const counts = prune(db, now - ttl, false);
+          if (prunedAnything(counts)) {
+            q.emit(db, null, "pruned", counts as unknown as Record<string, unknown>);
+          }
+        }
+      } catch (e) {
+        // retention is housekeeping: a failed pass is retried, never fatal
+        process.stderr.write("coordinate: retention pass failed: " + (e instanceof Error ? e.message : String(e)) + "\n");
+      }
+      lastPrune = now;
     }
 
     // Observability tick (seats-audit-design.md section 5): under

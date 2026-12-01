@@ -12,7 +12,7 @@ import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, type JobQue
 import { renderJobsTable } from "./format-table.ts";
 import { listAgents, missingCommand, resolveAgentCommand } from "./agents.ts";
 import { daemonWarning, waitForJob } from "./wait.ts";
-import { ConfigError, acpPermission, defaultMaxRuntimeS, observabilityMode, parseDurationSecs, validateConfig as cfgValidate } from "./config.ts";
+import { ConfigError, acpPermission, defaultMaxRuntimeS, observabilityMode, parseDurationSecs, retentionTtlS, validateConfig as cfgValidate } from "./config.ts";
 
 function cfgMode(): string {
   try {
@@ -25,7 +25,7 @@ function cfgMode(): string {
 function usage(): string {
   return (
     "usage: coordinate <verb> [args]\n" +
-    "verbs: enqueue, wait <id>, acp list|check, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
+    "verbs: enqueue, wait <id>, acp list|check, prune, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
     "audit [--json] [--drift-only] classifies resident agent sessions as queued, seated, parked, unseated-t3 or ad-hoc; report-only\n" +
     "jobs [--status a,b] [--kind a,b] [--search TEXT] [--sort id|created|priority|status|runtime] [--asc|--desc] [--limit N] [--json] [--watch] prints a human table; --json emits one v1 job JSON object per line (see docs/machine-schema.md)\n" +
     "logs <id> prints the newest captured stdout and stderr; --attempt N reads that attempt, --json emits paths and byte counts, --follow tails new output\n" +
@@ -34,6 +34,7 @@ function usage(): string {
     "tui runs the interactive triage screen (needs a TTY on stdout); hooks come from [tui] in config.toml\n" +
     "enqueue --acp <agent> --cwd <dir> --prompt <text> queues an agent session; --permission allow|reject answers the agent's tool requests (default reject), --registry FILE replaces the agent list\n" +
     "wait <id> [--timeout DUR] prints the job's output until it ends; exits 0 when done, 1 otherwise, 124 on timeout\n" +
+    "prune [--older-than DUR] [--dry-run] [--vacuum] deletes finished jobs, events and logs past the retention period ([retention] ttl, default 30d)\n" +
     "acp list [--json] shows the agents --acp accepts; acp check <agent> runs the protocol handshake without sending a prompt\n" +
     "enqueue options:\n" +
     "  --cwd DIR           working directory for the job\n" +
@@ -1410,6 +1411,47 @@ async function main(): Promise<void> {
         process.stdout.write("drift: " + String(drift.length) + " session(s) nobody admitted\n");
       }
     }
+  } else if (verb === "prune") {
+    let dryRun = false;
+    let vacuum = false;
+    let olderThan: number | null = null;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--dry-run") {
+        dryRun = true;
+      } else if (rest[i] === "--vacuum") {
+        vacuum = true;
+      } else if (rest[i] === "--older-than") {
+        i = i + 1;
+        olderThan = i < rest.length ? parseDurationSecs(rest[i]) : null;
+        if (olderThan === null || olderThan <= 0) {
+          fail("prune --older-than: expected a duration above zero, such as 12h or 30d");
+        }
+      } else {
+        fail("prune: unknown argument " + rest[i]);
+      }
+    }
+    const ttl = olderThan === null ? retentionTtlS() : olderThan;
+    if (ttl <= 0) {
+      fail("prune: retention is off in config.toml; pass --older-than");
+    }
+    const { prune } = await import("./retention.ts");
+    const counts = prune(db, Date.now() / 1000 - ttl, dryRun);
+    if (vacuum && !dryRun) {
+      db.exec("VACUUM");
+    }
+    process.stdout.write(
+      JSON.stringify({
+        v: 1,
+        dry_run: dryRun,
+        older_than_s: ttl,
+        jobs: counts.jobs,
+        events: counts.events,
+        log_files: counts.log_files,
+        messages: counts.messages,
+        waits: counts.waits,
+        spawn_audit: counts.spawn_audit,
+      }) + "\n",
+    );
   } else if (verb === "stats") {
     process.stdout.write(JSON.stringify(q.stats(db)) + "\n");
   } else if (verb === "dead") {
