@@ -1,5 +1,7 @@
 # Python retirement: inventory and plan
 
+**Historical (note added 2026-11-30).** The port is finished and `main` has no Python. The statuses, paths and estimates below describe 2026-11-23. See `parity-plan.md` for what was kept and dropped, and `ARCHITECTURE.md` for the current state.
+
 Status as of 2026-11-23 (branch `feat/ts-forwarder`). The TS port under `ts/`
 is scriptc-compiled into single static binaries and already covers the shipped
 CLI surface: enqueue, status, wait-on, release, cancel, stats, events,

@@ -28,9 +28,9 @@ Every verb sets `COORDINATE_DB` and `COORDINATE_CONFIG` into the run dir, so the
 
 All traffic goes through the local Bifrost gateway (`localhost:8317`); `run-acp.sh` pulls the key from the keychain service `bifrost` at job start. Registry entries ship with:
 
-- `bifrost/zai-coding-plan/glm-4.5-air` — coding-plan quota
-- `bifrost/minimax-coding-plan/MiniMax-M2` — coding-plan quota
-- `bifrost/codex-free` — free OpenRouter pool, slot cap 1 (free routes rate-limit hard)
+- `bifrost/zai-coding-plan/glm-4.5-air`: coding-plan quota
+- `bifrost/minimax-coding-plan/MiniMax-M2`: coding-plan quota
+- `bifrost/codex-free`: free OpenRouter pool, slot cap 1 (free routes rate-limit hard)
 
 Add an agent by adding a registry entry (and an `agents-bin/` wrapper + `opencode-configs/` file if it is an opencode variant). Codex can join through `@zed-industries/codex-acp` once installed; freebuff cannot join at all (its CLI strips prompt args, interactive only, no ACP).
 

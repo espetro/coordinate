@@ -2,7 +2,7 @@
 
 ## Setup
 
-You need [scriptc](https://github.com/vercel-labs/scriptc) 0.4.16, pnpm and zig 0.14.1. `mise install` installs all three from `mise.toml`. Newer zig releases removed the `zig cc` driver that scriptc calls, so keep 0.14.1.
+You need Node.js 24 or newer, pnpm, [scriptc](https://github.com/vercel-labs/scriptc) 0.4.16 and zig 0.14.1. `mise install` installs scriptc and zig from `mise.toml`, and `corepack enable` provides the pnpm version pinned in `package.json`. Newer zig releases removed the `zig cc` driver that scriptc calls, so keep 0.14.1.
 
 ```sh
 pnpm install
@@ -18,9 +18,12 @@ pnpm build:bin     # scriptc binaries into dist/ (Linux x64 on Linux, macOS on m
 | `src/` | The CLI, daemon, queue and event forwarder, plus the scriptc entry point `main-elf.ts` |
 | `test/` | `node --test` suites |
 | `bin/` | The Node entry point used by tests and development |
-| `scripts/` | Build scripts for each target and the SQLite shim |
+| `fixtures/` | The stub ACP agent used by tests and benchmarks |
+| `scripts/` | Build, release and site scripts, plus the seat and guard helpers (`scripts/README.md`) |
+| `bench/` | The benchmark harness |
 | `benchmarks/` | Measured results and how to reproduce them |
-| `examples/` | Plugin examples |
+| `examples/` | Example event sinks for `forward --exec` |
+| `marketing/` | The landing page, social image and icons |
 | `skills/` | The agent skill shipped with the repo |
 | `docs/` | User documentation, built into a site with [docmd](https://docmd.io) |
 | `.agents/docs/` | Design notes, research and spike reports for contributors |
@@ -31,22 +34,22 @@ pnpm build:bin     # scriptc binaries into dist/ (Linux x64 on Linux, macOS on m
 
 `docs/assets/theme.css` uses the same colours and fonts as the landing, so update both together. The social image, `docs/assets/social.png`, is a 1280×640 screenshot of `marketing/social.html`.
 
-The `docs` workflow builds and checks links on every change, and deploys to Cloudflare Pages once the repo has the `CLOUDFLARE_PAGES_PROJECT` variable and the two Cloudflare secrets set.
+The `docs` workflow builds the site and checks links when the docs, the landing page or the build script change. [coordinated.pages.dev](https://coordinated.pages.dev) is deployed by Cloudflare's Git integration. The workflow's own deploy job is skipped unless the repo has the `CLOUDFLARE_PAGES_PROJECT` variable, and it also needs the two Cloudflare secrets.
 
 ## Conventions
 
 - TypeScript compiled with scriptc is the only stack. The earlier Python version is on the `legacy/python` branch.
 - Conventional commits, one change per commit, no co-author trailers.
 - A number in the docs comes from a result file in `benchmarks/results/`, and the doc names the host it was measured on.
-- Releases are tags named `v*`. The release workflow builds the binaries and attaches them to a draft release.
+- Releases are tags named `v*`. The release workflow builds the binaries and publishes them on a GitHub release with generated notes.
 
 ## Real-agent ACP test
 
-The default tests use the stub agent in `test/fixtures/stub_acp_agent.mjs`. To test with a real agent, set `COORDINATE_ACP_REAL=1` and `COORDINATE_ACP_REAL_AGENT='{"command":...,"args":[...]}'`.
+The default tests use the stub agent in `fixtures/stub_acp_agent.mjs`. To test with a real agent, set `COORDINATE_ACP_REAL=1` and `COORDINATE_ACP_REAL_AGENT='{"command":...,"args":[...]}'`.
 
 ## Quality gates
 
-CI runs three gates on every PR: `pnpm test` (node --test suites), `pnpm lint` (oxlint) and `pnpm typecheck` (TypeScript 7 `tsc --noEmit`). Run all three locally before pushing. oxlint warnings do not fail the gate; errors do — suppress only with an inline comment stating why, as the existing `oxlint-disable-next-line` sites do.
+CI runs three gates on every pull request and push to `main`: `pnpm test` (node --test suites), `pnpm lint` (oxlint) and `pnpm typecheck` (TypeScript 7 `tsc --noEmit`). Run all three locally before pushing. oxlint warnings do not fail the gate; errors do. Suppress one only with an inline comment stating why, as the existing `oxlint-disable-next-line` sites do.
 
 ## Release process
 
