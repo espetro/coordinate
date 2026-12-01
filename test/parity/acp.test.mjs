@@ -120,6 +120,33 @@ test("test_acp_kill9_daemon_is_adopted_same_turn", { timeout: 90000 }, async () 
   assert.ok(events.includes("run_adopted"), events.join(","));
 });
 
+test("test_acp_prompt_carries_the_mail_note", { timeout: 60000 }, async () => {
+  const { r, registry } = stubRig(3000);
+  const cwd = fs.realpathSync(fs.mkdtempSync(path.join(r.dir, "job-")));
+  const out = cli(r, "enqueue", "--acp", "stub", "--cwd", cwd, "--prompt", "do the thing", "--registry", registry);
+  assert.equal(out.status, 0, out.stderr);
+  const jid = Number(out.stdout.trim());
+  assert.equal(cli(r, "send", "job:" + String(jid), "ping").status, 0);
+  const d = spawnDaemon(r);
+  try {
+    const journal = path.join(path.dirname(r.db), "runs", String(jid) + "-1", "in.ndjson");
+    const text = await waitFor(() => {
+      try {
+        const t = fs.readFileSync(journal, "utf8");
+        return t.includes("session/prompt") ? t : "";
+      } catch {
+        return "";
+      }
+    }, 20000);
+    assert.ok(text, "the prompt reaches the agent");
+    const prompt = text.split("\n").filter((l) => l.includes("session/prompt")).map((l) => JSON.parse(l))[0];
+    const sent = prompt.params.prompt.map((b) => b.text).join("");
+    assert.match(sent, /^coordinate: 1 message\(s\) waiting, run `coordinate inbox --self`\n\ndo the thing/);
+  } finally {
+    stopDaemon(d);
+  }
+});
+
 test("test_acp_enqueue_requires_cwd_and_prompt", { timeout: 30000 }, () => {
   const { r, registry } = stubRig(100);
   const out = cli(r, "enqueue", "--acp", "stub", "--prompt", "hi", "--registry", registry);
