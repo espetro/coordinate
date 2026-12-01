@@ -777,7 +777,7 @@ export function heartbeat(db: Database, jid: number, owner: string): boolean {
 export function finish(db: Database, jid: number, owner: string, status: string, outcome: string | null = null, exitCode: number | null = null): string | null {
   using _tx = writeTx(db);
   chargeRuntime(db, jid);
-  qRun(db, "UPDATE jobs SET status=?, outcome=COALESCE(?, outcome), lease_owner=NULL, lease_expires_at=NULL, pgid=NULL, pidfile=NULL, claim_at=NULL WHERE id=? AND status='running' AND lease_owner=?", [
+  const done = qRun(db, "UPDATE jobs SET status=?, outcome=COALESCE(?, outcome), lease_owner=NULL, lease_expires_at=NULL, pgid=NULL, pidfile=NULL, claim_at=NULL WHERE id=? AND status='running' AND lease_owner=?", [
     status,
     outcome,
     jid,
@@ -799,7 +799,11 @@ export function finish(db: Database, jid: number, owner: string, status: string,
   if (exitCode !== null) {
     data["exit_code"] = exitCode;
   }
-  emitWithLogPaths(db, jid, status === "done" ? "done" : status, data);
+  // A job already ended by the time cap, a cancel or an earlier call keeps its
+  // one terminal event.
+  if (done.changes > 0) {
+    emitWithLogPaths(db, jid, status === "done" ? "done" : status, data);
+  }
   return event;
 }
 
