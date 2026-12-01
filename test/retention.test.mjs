@@ -146,3 +146,27 @@ test("prune rejects a bad config value and bad arguments", () => {
     fs.rmSync(r.dir, { recursive: true, force: true });
   }
 });
+
+test("prune keeps events the forwarder cursor has not passed", { timeout: 60000 }, async () => {
+  const r = rig();
+  try {
+    await runJobs(r, 3);
+    backdate(r, 1, 40);
+    backdate(r, 2, 40);
+    const last1 = Number(one(r, "SELECT MAX(id) AS n FROM events WHERE job_id=1").n);
+    const cursor = path.join(r.dir, "state", "coordinate", "forward-cursor");
+    fs.mkdirSync(path.dirname(cursor), { recursive: true });
+    // the forwarder has delivered job 1's events but not job 2's
+    fs.writeFileSync(cursor, String(last1) + "\n");
+    const done = JSON.parse(cli(r, "prune").stdout);
+    assert.ok(done.jobs >= 2);
+    assert.equal(count(r, "events", "job_id=1"), 0);
+    assert.ok(count(r, "events", "job_id=2") > 0, "undelivered events survive");
+    // once the forwarder catches up, they go
+    fs.writeFileSync(cursor, "999999\n");
+    cli(r, "prune");
+    assert.equal(count(r, "events", "job_id=2"), 0);
+  } finally {
+    await cleanup(r);
+  }
+});

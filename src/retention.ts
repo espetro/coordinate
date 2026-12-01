@@ -4,12 +4,15 @@
 //
 // Two rows are always kept. The newest job, because job ids are max(id)+1 and
 // deleting it would hand its id to the next job. The newest event, because event
-// ids are the cursor `events --since` and the forwarder resume from.
+// ids are the cursor `events --since` and the forwarder resume from. Events
+// above the forwarder cursor file are kept too, so a forwarder that was down
+// longer than the retention period still receives them.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { BindValue, Database } from "@cutils/sqlite";
 import * as q from "./queue.ts";
+import { defaultCursorPath } from "./forwarder.ts";
 
 export const PRUNE_BATCH = 500;
 export const PRUNE_INTERVAL_S = 3600;
@@ -29,6 +32,17 @@ interface PathRow {
 }
 
 const LOG_NAME = /^(\d+)-\d+\.(stdout|stderr)\.log$/;
+
+// Events the forwarder has not passed yet. With no cursor file there is no
+// forwarder to protect, so nothing is held back.
+function forwardFloor(): number {
+  try {
+    const n = Number(fs.readFileSync(defaultCursorPath(), "utf8").trim());
+    return Number.isFinite(n) ? Math.floor(n) : Number.MAX_SAFE_INTEGER;
+  } catch {
+    return Number.MAX_SAFE_INTEGER;
+  }
+}
 
 function del(db: Database, sql: string, binds: BindValue[]): number {
   return Number(q.qRun(db, sql, binds).changes);
@@ -59,7 +73,7 @@ function pruneJobs(db: Database, cutoff: number, limit: number, counts: PruneCou
     del(db, "DELETE FROM entities WHERE id=?", [owner]);
     counts.messages = counts.messages + del(db, "DELETE FROM mailbox WHERE owner_id=?", [owner]);
     counts.waits = counts.waits + del(db, "DELETE FROM waits WHERE owner_id=?", [owner]);
-    counts.events = counts.events + del(db, "DELETE FROM events WHERE job_id=? AND id < (SELECT MAX(id) FROM events)", [row.id]);
+    counts.events = counts.events + del(db, "DELETE FROM events WHERE job_id=? AND id <= ? AND id < (SELECT MAX(id) FROM events)", [row.id, forwardFloor()]);
     counts.jobs = counts.jobs + del(db, "DELETE FROM jobs WHERE id=?", [row.id]);
   }
   return rows.length;
@@ -72,8 +86,8 @@ function pruneRest(db: Database, cutoff: number, counts: PruneCounts): void {
     counts.events +
     del(
       db,
-      "DELETE FROM events WHERE ts<? AND (job_id IS NULL OR job_id NOT IN (SELECT id FROM jobs)) AND id < (SELECT MAX(id) FROM events)",
-      [cutoff],
+      "DELETE FROM events WHERE ts<? AND (job_id IS NULL OR job_id NOT IN (SELECT id FROM jobs)) AND id <= ? AND id < (SELECT MAX(id) FROM events)",
+      [cutoff, forwardFloor()],
     );
   counts.messages = counts.messages + del(db, "DELETE FROM mailbox WHERE state='dead' AND created_at<?", [cutoff]);
   counts.waits =
