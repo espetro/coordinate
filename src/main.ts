@@ -992,6 +992,22 @@ async function main(): Promise<void> {
         shellStr !== null
           ? cp.spawn(process.platform === "win32" ? "cmd.exe" : "/bin/sh", [process.platform === "win32" ? "/c" : "-c", shellStr], { stdio: "inherit" })
           : cp.spawn(cmd[0], cmd.slice(1), { stdio: "inherit" });
+      // A host stops a session by signalling this process. Pass that on and wait
+      // for the tool to exit, so the grant is released and the run is recorded.
+      const forward = (sig: "SIGTERM" | "SIGHUP"): void => {
+        const pid = proc.pid;
+        if (pid !== undefined) {
+          try {
+            process.kill(pid, sig);
+          } catch {
+            // already gone
+          }
+        }
+      };
+      process.on("SIGTERM", () => forward("SIGTERM"));
+      process.on("SIGHUP", () => forward("SIGHUP"));
+      // a terminal interrupt already reaches the tool through the process group
+      process.on("SIGINT", () => {});
       return await new Promise((resolve) => {
         proc.on("error", (err: Error) => {
           process.stderr.write("coordinate run: spawn failed: " + err.message + "\n");
@@ -1009,7 +1025,12 @@ async function main(): Promise<void> {
     const { slotLimit } = await import("./config.ts");
     // Machine keys follow the machine cap, other keys the static slot table.
     const limit = key.startsWith("machine:") ? q.leaseLimit(db, key) : slotLimit(key);
+    const program = shellStr !== null ? "sh" : path.basename(cmd[0]);
+    const refused = (reason: string): void => {
+      q.emit(db, null, "run_refused", { key, cost, label: seatLabel, cmd: program, reason });
+    };
     if (cost > limit) {
+      refused("ungrantable");
       process.stderr.write(JSON.stringify({ error: "ungrantable", key, cost, limit }) + "\n");
       process.exit(4);
     }
@@ -1017,6 +1038,7 @@ async function main(): Promise<void> {
     q.registerEntity(db, owner, "process", null);
     let grantId: string | null = q.acquireLease(db, key, owner, cost);
     if (grantId === null && failFast) {
+      refused("full");
       process.stderr.write(
         JSON.stringify({ error: "seat_unavailable", key, cost, label: seatLabel }) + "\n",
       );
@@ -1052,10 +1074,12 @@ async function main(): Promise<void> {
           break;
         }
         if (w.state === "expired") {
+          refused("timeout");
           process.stderr.write(JSON.stringify({ error: "timeout", key, wait_id: waitId }) + "\n");
           process.exit(3);
         }
         if (w.state === "cancelled") {
+          refused("cancelled");
           process.stderr.write(JSON.stringify({ error: "cancelled", key, wait_id: waitId }) + "\n");
           process.exit(4);
         }
@@ -1068,7 +1092,10 @@ async function main(): Promise<void> {
         q.refreshLease(db, grantId);
       }
     }, Math.max(1000, Math.floor(q.LEASE_S * 1000 / 3)));
+    q.emit(db, null, "run_started", { grant_id: grantId, key, cost, label: seatLabel, cmd: program });
+    const startedAt = Date.now() / 1000;
     const code = await runChild();
+    q.emit(db, null, "run_ended", { grant_id: grantId, key, duration_s: Date.now() / 1000 - startedAt, exit_code: code });
     clearInterval(refresh);
     if (grantId !== null) {
       q.releaseLease(db, grantId);
