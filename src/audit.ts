@@ -54,6 +54,10 @@ const AGENT_NAMES: Record<string, boolean> = {
   hermes: true,
   qwen: true,
   kimi: true,
+  "cursor-agent": true,
+  agy: true,
+  aider: true,
+  goose: true,
   "opencode-pty": true,
 };
 
