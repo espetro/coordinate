@@ -169,6 +169,13 @@ function argv0Of(kind: string, payload: q.Payload): string | null {
   return toks[0];
 }
 
+// Tells a starting attempt that mail is waiting, so it does not have to know to
+// look. Empty when there is none.
+function mailNote(db: Database, jid: number): string {
+  const n = q.pendingMailCount(db, "job:" + String(jid));
+  return n === 0 ? "" : "coordinate: " + String(n) + " message(s) waiting, run `coordinate inbox --self`";
+}
+
 function spawnJob(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[], runningAcp: RunningAcp[]): cp.ChildProcess {
   if (kind === "acp") {
     // ACP lane: no tool-class matching, no shell; the agent gets pipes and JSON-RPC.
@@ -180,11 +187,16 @@ function spawnJob(db: Database, jid: number, owner: string, kind: string, payloa
     if (opened !== null) {
       q.recordLogFiles(db, jid, attempt, opened.pair);
     }
+    const agentPayload = acpPayloadOf(payload);
+    const note = mailNote(db, jid);
+    if (note !== "") {
+      agentPayload.prompt = note + "\n\n" + agentPayload.prompt;
+    }
     const handle = startAcpJob(
       db,
       jid,
       owner,
-      acpPayloadOf(payload),
+      agentPayload,
       jobEnv(jid, deadlineEnv(db, jid), att.attempt, att.maxAttempts),
       opened === null ? null : { stdoutFd: opened.stdoutFd, stderrFd: opened.stderrFd },
     );
@@ -227,6 +239,10 @@ function spawnRaw(db: Database, jid: number, owner: string, kind: string, payloa
   if (opened !== null) {
     q.recordLogFiles(db, jid, attemptNow, opened.pair);
     logFds = { stdoutFd: opened.stdoutFd, stderrFd: opened.stderrFd };
+    const note = mailNote(db, jid);
+    if (note !== "") {
+      fs.writeSync(logFds.stderrFd, note + "\n");
+    }
   }
   const stdio: ("ignore" | "inherit" | number)[] =
     logFds === null ? ["ignore", "inherit", "inherit"] : ["ignore", logFds.stdoutFd, logFds.stderrFd];

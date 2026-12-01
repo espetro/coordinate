@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import "koffi";
 import "@cutils/sqlite/node-binding";
+import { rig as daemonRig, cli as daemonCli, startDaemon, cleanup } from "./parity/helpers.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const BIN = path.join(ROOT, "bin", "coordinate.mjs");
@@ -233,4 +234,18 @@ test("CLI bare inbox reads your own mail; foreign reads and acks are recorded", 
   assert.match(events(), /message_acked/);
   assert.equal(cli(r, "inbox", "--peek").stdout.trim(), "", "an acked message is no longer pending");
   assert.equal(cli(r, "inbox", "--ack", "999").status, 1);
+});
+
+test("a starting job is told that mail is waiting", { timeout: 30000 }, async () => {
+  const r = daemonRig();
+  const jid = daemonCli(r, "enqueue", "--run-at", "2s", "--", "true").stdout.trim();
+  daemonCli(r, "send", "job:" + jid, "read me");
+  startDaemon(r);
+  try {
+    const w = daemonCli(r, "wait", jid, "--timeout", "25s");
+    assert.equal(w.status, 0, w.stderr);
+    assert.match(daemonCli(r, "logs", jid).stdout, /1 message\(s\) waiting, run `coordinate inbox --self`/);
+  } finally {
+    await cleanup(r);
+  }
 });

@@ -1404,8 +1404,8 @@ export function sendMessage(
   }
   const id = Number(r.lastInsertRowid);
   emit(db, null, "message_sent", { message_id: id, owner, kind, sender });
-  // Running and queued jobs are not interrupted; they read the mailbox at their
-  // own boundary.
+  // Running and queued jobs are not interrupted; they are told about waiting
+  // mail when their next attempt starts.
   if (owner.startsWith("job:")) {
     wakeForMail(db, Number(owner.slice(4)));
   }
@@ -1439,6 +1439,14 @@ export function wakeDueMail(db: Database): void {
   for (const r of rows) {
     wakeForMail(db, r.id);
   }
+}
+
+export function pendingMailCount(db: Database, owner: string): number {
+  const row = qOne(db, "SELECT COUNT(*) AS c FROM mailbox WHERE owner_id=? AND state='pending' AND deliver_at<=?", [
+    owner,
+    Date.now() / 1000,
+  ]) as { c: number } | null;
+  return row === null ? 0 : row.c;
 }
 
 // The recipient confirms it acted on a message. `delivered` only says that an
