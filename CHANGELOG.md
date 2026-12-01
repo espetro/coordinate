@@ -2,6 +2,13 @@
 
 All notable changes to coordinate are documented here. This file is generated and maintained by [changesets](https://github.com/changesets/changesets); entries before 0.3.0 were reconstructed retroactively from the release history.
 
+## 0.4.0
+
+### Minor Changes
+
+- e1d0fba: Agent enforcement surface: `scripts/coordinate-guard-install` wires the `coordinate-guard` PreToolUse hook into Claude Code and Devin configs (idempotent, `--dry-run`, `--uninstall`, `--mode warn` for soak), so agent sessions cannot spawn agent CLIs outside queue jobs. `install.sh` now installs the four helper scripts (`coordinate-seat`, `coordinate-seat-install`, `coordinate-guard`, `coordinate-guard-install`) alongside the binary, and the README leads with the session-density moat: thousands of agent sessions bounded by caps and parking, not by RAM.
+- f43ca4f: Session seats and drift observability: `coordinate audit` classifies resident agent sessions (queued, seated, parked, unseated-t3, ad-hoc) from the process table and the queue's own rows; `[observability] mode = "full"` in config.toml makes the daemon audit on a tick and emit `session_drift` events when unseated sessions appear (default `queue-only`). `coordinate run --fail-fast --label` takes a seat and refuses instead of queueing when the device budget is full, which is what the new T3 provider seat wrapper (`scripts/coordinate-seat`, installer `coordinate-seat-install`) uses so every T3 session holds a lease for its lifetime.
+
 ## 0.3.0
 
 ### Minor changes
