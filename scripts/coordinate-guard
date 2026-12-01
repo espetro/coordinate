@@ -46,6 +46,9 @@ SPAWNS = {
     "gemini",
     "kiro",
     "continue",
+    "kimi",
+    "goose",
+    "agy",
 }
 SPAWN_ARGS = {
     "acp",
@@ -211,9 +214,9 @@ def main():
 
     msg = (
         "coordinate-guard: `%s` starts an agent session outside the queue. "
-        "Use `t3q new <project> <msg>` or `t3q send <thread> <msg>` (queued T3 threads), "
-        "or `coordinate enqueue -- <cmd>` for other headless work. "
-        "Queue caps are this machine's overload control." % hit
+        "Queue it instead: `coordinate enqueue --acp <agent> --cwd . --prompt '<task>' --follow` "
+        "(agent names: `coordinate acp list`), or `coordinate enqueue --cwd . --follow -- <cmd>` "
+        "for any other command. Queue caps are this machine's overload control." % hit
     )
     sys.stderr.write(("WARN " if mode == "warn" else "BLOCKED: ") + msg + "\n")
     return 0 if mode == "warn" else 2

@@ -8,9 +8,10 @@
 #   devin   $XDG_CONFIG_HOME/devin/config.json    matcher "exec"
 #           (COORDINATE_CLAUDE_SETTINGS / COORDINATE_DEVIN_CONFIG override paths)
 #
-# The hook entry is appended to hooks.PreToolUse; existing entries are never
-# touched. Idempotent: an entry whose command mentions coordinate-guard is
-# skipped. --uninstall removes only those entries.
+# The hook entry is appended to hooks.PreToolUse, which is created when the
+# config has none. Existing entries are never touched, and the file is copied to
+# <file>.coordinate.bak before a change. Idempotent: an entry whose command
+# mentions coordinate-guard is skipped. --uninstall removes only those entries.
 #
 # Usage: coordinate-guard-install [--dry-run] [--targets claude,devin]
 #        [--mode warn|block] [--uninstall]
@@ -49,7 +50,7 @@ export CLAUDE_SETTINGS="${COORDINATE_CLAUDE_SETTINGS:-$HOME/.claude/settings.jso
 export DEVIN_CONFIG="${COORDINATE_DEVIN_CONFIG:-$XDG_CONFIG/devin/config.json}"
 
 python3 - <<'EOF'
-import json, os, sys
+import json, os, shlex, shutil, sys
 
 guard = os.environ["GUARD"]
 targets_arg = os.environ.get("TARGETS", "")
@@ -59,9 +60,9 @@ dry_run = os.environ.get("DRY_RUN") == "1"
 uninstall = os.environ.get("UNINSTALL") == "1"
 
 if mode == "warn":
-    command = "COORDINATE_GUARD=warn " + guard
+    command = "COORDINATE_GUARD=warn " + shlex.quote(guard)
 elif mode == "block" or mode == "":
-    command = guard
+    command = shlex.quote(guard)
 else:
     print("coordinate-guard-install: --mode must be warn or block", file=sys.stderr)
     sys.exit(1)
@@ -78,10 +79,20 @@ SPECS = {
 }
 
 def hook_entries(data):
-    hooks = data.get("hooks")
+    """The PreToolUse list, created in memory when absent; None if another shape."""
+    if not isinstance(data, dict):
+        return None
+    hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         return None
-    return hooks.get("PreToolUse")
+    entries = hooks.setdefault("PreToolUse", [])
+    return entries if isinstance(entries, list) else None
+
+def save(path, data):
+    shutil.copy2(path, path + ".coordinate.bak")
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
 
 def has_guard(entry):
     for h in entry.get("hooks") or []:
@@ -97,13 +108,14 @@ for name, spec in SPECS.items():
     if not os.path.isfile(path):
         results[name] = {"path": path, "status": "missing-config"}
         continue
-    with open(path) as f:
-        data = json.load(f)
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except ValueError as e:
+        results[name] = {"path": path, "status": "unreadable-config", "error": str(e)}
+        continue
     entries = hook_entries(data)
     if entries is None:
-        results[name] = {"path": path, "status": "no-hooks-section"}
-        continue
-    if not isinstance(entries, list):
         results[name] = {"path": path, "status": "unexpected-shape"}
         continue
 
@@ -111,9 +123,8 @@ for name, spec in SPECS.items():
         kept = [e for e in entries if not (isinstance(e, dict) and has_guard(e))]
         removed = len(entries) - len(kept)
         if removed and not dry_run:
-            data.setdefault("hooks", {})["PreToolUse"] = kept
-            with open(path, "w") as f:
-                json.dump(data, f, indent=2)
+            data["hooks"]["PreToolUse"] = kept
+            save(path, data)
         results[name] = {"path": path, "status": "uninstalled" if removed else "not-installed", "removed": removed}
         continue
 
@@ -127,8 +138,7 @@ for name, spec in SPECS.items():
     }
     if not dry_run:
         entries.append(entry)
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)
+        save(path, data)
     results[name] = {"path": path, "status": "installed" if not dry_run else "would-install", "matcher": spec["matcher"], "command": command}
 
 print(json.dumps({"dry_run": dry_run, "uninstall": uninstall, "results": results}, indent=2))
