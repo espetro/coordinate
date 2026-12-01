@@ -3,9 +3,9 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: ["docs/**", ".github/workflows/docs.yml"]
+    paths: ["docs/**", "marketing/landing.html", "scripts/build-site.mjs", ".github/workflows/docs.yml"]
   pull_request:
-    paths: ["docs/**", ".github/workflows/docs.yml"]
+    paths: ["docs/**", "marketing/landing.html", "scripts/build-site.mjs", ".github/workflows/docs.yml"]
 
 permissions:
   contents: read

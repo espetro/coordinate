@@ -25,9 +25,13 @@ pnpm build:bin     # scriptc binaries into dist/ (Linux x64 on Linux, macOS on m
 | `docs/` | User documentation, built into a site with [docmd](https://docmd.io) |
 | `.agents/docs/` | Design notes, research and spike reports for contributors |
 
-## Docs site
+## Landing and docs site
 
-`docs/` is plain Markdown, and docmd is a pinned dev dependency. `pnpm docs:build` writes `site/` with the pages, `llms.txt` and `llms-full.txt`, and `pnpm docs:validate` checks the internal links. The `docs` workflow builds and checks links on every change, and deploys to Cloudflare Pages once the repo has the `CLOUDFLARE_PAGES_PROJECT` variable and the two Cloudflare secrets set.
+`docs/` is plain Markdown, and docmd is a pinned dev dependency. `pnpm docs:build` runs `scripts/build-site.mjs`. It copies `marketing/landing.html` to `site/index.html`, builds the docs, `llms.txt` and `llms-full.txt` in `site/docs/`, and adds redirects for the old docs URLs. `pnpm docs:validate` checks the docs' internal links.
+
+`docs/assets/theme.css` uses the same colours and fonts as the landing, so update both together. The social image, `docs/assets/social.png`, is a 1280×640 screenshot of `marketing/social.html`.
+
+The `docs` workflow builds and checks links on every change, and deploys to Cloudflare Pages once the repo has the `CLOUDFLARE_PAGES_PROJECT` variable and the two Cloudflare secrets set.
 
 ## Conventions
 
@@ -35,6 +39,10 @@ pnpm build:bin     # scriptc binaries into dist/ (Linux x64 on Linux, macOS on m
 - Conventional commits, one change per commit, no co-author trailers.
 - A number in the docs comes from a result file in `benchmarks/results/`, and the doc names the host it was measured on.
 - Releases are tags named `v*`. The release workflow builds the binaries and attaches them to a draft release.
+
+## Real-agent ACP test
+
+The default tests use the stub agent in `test/fixtures/stub_acp_agent.mjs`. To test with a real agent, set `COORDINATE_ACP_REAL=1` and `COORDINATE_ACP_REAL_AGENT='{"command":...,"args":[...]}'`.
 
 ## Quality gates
 

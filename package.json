@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "build:bin": "sh scripts/build-bin.sh",
-    "docs:build": "pnpm -C docs exec docmd build",
+    "docs:build": "node scripts/build-site.mjs",
     "docs:validate": "pnpm -C docs exec docmd validate",
     "test": "sh scripts/build-sqlite-shared.sh && node --test",
     "changeset": "changeset",
