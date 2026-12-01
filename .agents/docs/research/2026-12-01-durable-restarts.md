@@ -59,6 +59,18 @@ Ways to cut it further, cheapest first:
 
 Open question for a spike: can scriptc produce a host under a few MiB, or does the host need to be a separate tiny program? Measure a scriptc hello-world and a poll-loop relay before choosing.
 
+## Measured: the keeper (built)
+
+Resident memory of the keeper holding N running shell jobs (`sleep 40`), compiled binary built from `feat/agent-workflow`, private temp database (M, 2026-12-01, MacBook Air Mac16,12, arm64, 24 GiB, macOS 27.2, load average about 6 to 7 from other work):
+
+| Running jobs | Keeper RSS | Daemon RSS |
+|---|---|---|
+| 1 | 8,464 KiB | 17,408 KiB |
+| 10 | 8,688 KiB | 17,760 KiB |
+| 100 | 8,816 KiB | 18,032 KiB |
+
+About 3.5 KiB per additional job for the keeper, so 100 jobs cost one 8.6 MiB process instead of 100 relays of 1.6 MiB or more. Shell jobs only: ACP jobs add one journal tail and one stdout pipe each, not measured at 100. Time to adopt after a daemon restart and the loss when the keeper itself is killed are covered by tests (`test_kill9_daemon_mid_job_is_adopted`, `test_acp_kill9_daemon_is_adopted_same_turn`) but not timed.
+
 ## Do we need a process per job? What actor runtimes teach
 
 Actors are cheap because of three things, none of which is "a process per actor":
