@@ -10,5 +10,9 @@ Run them from anywhere. Each script changes to the repo root first.
 | `build-win.sh` | Cross-compiles the Windows binary from Linux |
 | `build-sqlite-shared.sh` | Builds the shared SQLite library that the Node test path loads. `pnpm test` runs it when the library is missing |
 | `zigcc-wrap` | A wrapper that restores the `zig cc` driver scriptc invokes |
+| `coordinate-seat` | Seat wrapper: runs a command under a `machine:` lease so the session counts against the device budget. Used as the T3 provider launch shim |
+| `coordinate-seat-install` | Rewrites T3 `providerInstances` launch keys to point at generated seat shims under the coordinate state dir. `--dry-run` first |
+| `coordinate-guard` | PreToolUse hook that blocks agent-CLI spawns outside coordinate jobs. `COORDINATE_GUARD=warn` annotates instead of blocking |
+| `coordinate-guard-install` | Wires `coordinate-guard` into Claude Code and Devin hook configs. `--dry-run`, `--uninstall`, `--mode warn` |
 
-The toolchain versions are pinned in `mise.toml`.
+`install.sh` installs the four `coordinate-*` helpers into the same prefix as the binary. The toolchain versions are pinned in `mise.toml`.
