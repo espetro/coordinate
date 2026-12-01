@@ -59,6 +59,33 @@ Ways to cut it further, cheapest first:
 
 Open question for a spike: can scriptc produce a host under a few MiB, or does the host need to be a separate tiny program? Measure a scriptc hello-world and a poll-loop relay before choosing.
 
+## Do we need a process per job? What actor runtimes teach
+
+Actors are cheap because of three things, none of which is "a process per actor":
+1. Many logical actors share one OS process. A newly spawned Erlang process is 327 words, 2,616 bytes (P, Erlang efficiency guide, OTP 27). Akka states "roughly 300 bytes per instance" (P, Akka docs). The runtime schedules them, so there is no per-actor kernel object.
+2. Idle actors are evicted and their state is persisted. Rivet actors "sleep when idle, wake on the next request with state intact" and a background task does not keep one awake (P, rivet.dev lifecycle docs). Orleans and Dapr do the same with reminders.
+3. Reactivation is on demand, so the cost of a thousand parked actors is rows in storage.
+
+Coordinate already has 2 and 3: a parked job or a mailbox is a database row with zero running cost. The only heavy thing is the agent's own OS process, and no actor runtime keeps an OS child alive across a restart of its host process. Rivet's own rule shows the same limit: work that must finish has to be wrapped in `keepAwake`. So the real question is who holds the agent's pipes, and there are four answers:
+
+| Option | Extra processes | Memory per running job | Survives daemon restart | Survives holder crash | Cost of an interruption |
+|---|---|---|---|---|---|
+| A. Journal only: the daemon (or a tool the job calls) writes checkpoints, a restart resumes from the last one | 0 | 0 | No, the agent dies with the daemon | n/a | The turn in flight is repeated (M, measured: one repeated turn) |
+| B. One keeper process for all jobs, holding every pipe and journal, daemon talks to it over a socket | 1 | Kilobytes (a descriptor and a buffer, the actor argument) (C) | Yes | No, all jobs in flight lose their turn, then fall back to A | None on daemon restart |
+| C. One host per job (conmon pattern) | N | 1.6 MiB with a tiny relay, up to 17 MiB with the full binary (M) | Yes | Only that job | None |
+| D. Operating system units per job (systemd transient units, launchd jobs) | N, owned by the OS | Unit overhead, not measured | Yes | Only that job | None, but Linux and macOS differ |
+
+A tool the jobs call to write to a journal (the question from review) is option A. It is the right base layer and costs nothing, but it cannot keep a live agent running, so a restart still repeats the turn in flight. It also needs the agent to cooperate, while a keeper or host works for any agent.
+
+containerd moved the same way for the same reason: its shim v2 runs one shim per pod instead of one per container (C, from memory of the containerd docs, not re-read here). Fewer processes, same restart survival.
+
+Recommendation, layered so each layer limits the failure of the next:
+1. Always write the journal (A): session id, last completed turn, run token. This also covers a keeper crash and a reboot.
+2. Add one stable keeper (B) that owns the pipes of all running jobs. It is the small, rarely changed component from the stable contract section, and it costs one process instead of N. Its blast radius is larger than a per-job host, so keep it tiny, supervised by the service manager, and restart it only on a contract change.
+3. Use per-job hosts (C) only if a spike shows the keeper cannot be made stable enough, or when users need job isolation (for example separate users or cgroups).
+
+The spike should compare A, B and C on three numbers: resident memory with 1, 10 and 100 running jobs, time to adopt after a daemon restart, and what is lost when the holder itself is killed.
+
 ## What the mailbox and state machines should take from durable actors
 
 The mailbox is already a durable per-owner queue in SQLite, which is the Restate virtual object queue and the Temporal signal queue in miniature. The job lifecycle is a state machine with an event table as its journal.
@@ -73,7 +100,7 @@ Gaps and lessons:
 
 ## Proposed order
 
-1. Spike: measure a scriptc host and a C relay, and fix the journal and handshake format. Output: a numbers table and a protocol note.
+1. Spike: compare journal only, one keeper for all jobs and one host per job (numbers listed in the actor section), and fix the journal and handshake format. Output: a numbers table and a protocol note.
 2. Fix the service handoff (Linux first, reproduce before fixing) and take jobs out of the daemon's cgroup or process tree.
 3. Interruptions do not charge attempts. A stopping daemon drains instead of exiting.
 4. Build the host, with adoption in the daemon before the first reap. Bench scenarios from the readoption design.
@@ -93,3 +120,6 @@ Gaps and lessons:
 - https://doc.akka.io/libraries/akka-core/current/typed/persistence.html
 - https://github.com/akka/akka-meta/blob/master/ComparisonWithOrleans.md
 - https://docs.temporal.io (worker versioning)
+- https://www.erlang.org/doc/system/eff_guide_processes.html
+- https://doc.akka.io/libraries/akka-core/current/general/actor-systems.html
+- https://www.rivet.dev/docs/actors/ and https://www.rivet.dev/docs/actors/lifecycle/
