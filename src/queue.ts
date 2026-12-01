@@ -460,7 +460,8 @@ export interface LogPathPair {
 // Open the per-attempt log files and return the descriptors the child
 // inherits. The daemon passes them as the child's stdout/stderr fds, so the
 // output lands in the files without a copy in the daemon's memory.
-// ACP jobs keep stdout for the protocol, so only stderr is captured there.
+// ACP jobs keep the agent's stdout for the protocol; the daemon writes their
+// stdout file from the session updates.
 export function openLogFiles(
   jid: number,
   attempt: number,

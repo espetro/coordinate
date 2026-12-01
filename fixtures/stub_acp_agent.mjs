@@ -28,12 +28,40 @@ function saveState(st) {
 }
 
 const cancelled = new Set();
+// requests this stub has sent to the client, by id
+const pending = new Map();
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
 const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+// One tool permission round trip; resolves with the chosen optionId or the
+// outcome word. The string request id checks that the client echoes ids as sent.
+async function askPermission(sid) {
+  const id = "perm-1";
+  const reply = new Promise((res) => pending.set(id, res));
+  send({
+    jsonrpc: "2.0",
+    id: id,
+    method: "session/request_permission",
+    params: {
+      sessionId: sid,
+      toolCall: { toolCallId: "t1", title: "delete build output" },
+      options: [
+        { optionId: "yes", name: "Allow", kind: "allow_once" },
+        { optionId: "no", name: "Reject", kind: "reject_once" },
+      ],
+    },
+  });
+  const msg = await reply;
+  const outcome = msg.result === undefined ? null : msg.result.outcome;
+  if (!outcome) {
+    return "error";
+  }
+  return outcome.outcome === "selected" ? outcome.optionId : outcome.outcome;
+}
 
 async function turn(sid) {
   const st = loadState();
@@ -43,6 +71,10 @@ async function turn(sid) {
   const n = Number(process.env["STUB_CHUNKS"] || "5");
   const dur = Number(process.env["STUB_TURN_MS"] || "500");
   const step = dur / Math.max(n, 1);
+  if (process.env["STUB_PERMISSION"] === "1") {
+    const answer = await askPermission(sid);
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "permission " + answer + "\n" } } } });
+  }
   const forever = process.env["STUB_FOREVER"] === "1";
   if (forever) {
     for (;;) {
@@ -71,6 +103,12 @@ async function handle(msg) {
   const method = msg["method"] === undefined ? "" : String(msg["method"]);
   const params = msg["params"] === undefined ? {} : msg["params"];
   const id = msg["id"];
+  if (method === "" && pending.has(id)) {
+    const resolve = pending.get(id);
+    pending.delete(id);
+    resolve(msg);
+    return;
+  }
   if (method === "initialize") {
     send({ jsonrpc: "2.0", id: id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "stub-acp-agent", version: "1.0" } } });
   } else if (method === "session/new") {

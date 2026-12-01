@@ -14,7 +14,7 @@ import { dbPath } from "./env.ts";
 import { Database } from "@cutils/sqlite";
 import * as q from "./queue.ts";
 import type { AcpHandle } from "./acp.ts";
-import { acpPayloadOf, startAcpJob } from "./acp.ts";
+import { acpOutcomeNote, acpPayloadOf, startAcpJob } from "./acp.ts";
 import { ConfigError, observabilityFull, slotLimit, validateConfig } from "./config.ts";
 import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
 import * as up from "./upgrade.ts";
@@ -171,10 +171,11 @@ function argv0Of(kind: string, payload: q.Payload): string | null {
 function spawnJob(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[], runningAcp: RunningAcp[]): cp.ChildProcess {
   if (kind === "acp") {
     // ACP lane: no tool-class matching, no shell; the agent gets pipes and JSON-RPC.
-    // Its stdout carries the protocol, so only stderr goes to a log file.
+    // Its stdout carries the protocol, so the daemon writes the stdout log itself
+    // from the session updates; stderr goes to its file directly.
     const att = attemptEnv(db, jid);
     const attempt = Number(att.attempt);
-    const opened = q.openLogFiles(jid, attempt, false);
+    const opened = q.openLogFiles(jid, attempt, true);
     if (opened !== null) {
       q.recordLogFiles(db, jid, attempt, opened.pair);
     }
@@ -184,7 +185,7 @@ function spawnJob(db: Database, jid: number, owner: string, kind: string, payloa
       owner,
       acpPayloadOf(payload),
       jobEnv(jid, deadlineEnv(db, jid), att.attempt, att.maxAttempts),
-      opened === null ? null : opened.stderrFd,
+      opened === null ? null : { stdoutFd: opened.stdoutFd, stderrFd: opened.stderrFd },
     );
     runningAcp.push({ jid, handle, settled: false });
     return handle.proc;
@@ -477,7 +478,7 @@ export async function run(): Promise<void> {
     for (let i = runningAcp.length - 1; i >= 0; i--) {
       const ra = runningAcp[i];
       if (ra.handle.settled) {
-        const event = q.finish(db, ra.jid, owner, ra.handle.done && ra.handle.failure === null ? "done" : "failed", ra.handle.failure);
+        const event = q.finish(db, ra.jid, owner, ra.handle.done && ra.handle.failure === null ? "done" : "failed", acpOutcomeNote(ra.handle));
         if (event !== null) {
           q.release(db, event);
         }
@@ -596,7 +597,8 @@ export async function run(): Promise<void> {
         if (e instanceof Parked) {
           busy = true; // parked at the heavy-spawn boundary, no worker spawned
         } else {
-          q.finish(db, got.jid, owner, "failed");
+          const why = e instanceof Error ? e.message : String(e);
+          q.finish(db, got.jid, owner, "failed", "spawn failed: " + why);
         }
       }
     }

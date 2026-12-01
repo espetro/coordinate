@@ -1,21 +1,17 @@
-// ACP agent-session lane (port of the legacy/python ACP path, inlined).
-//
-// The Python daemon spawned an external `fleet-acp` wrapper that spoke Agent Client
-// Protocol JSON-RPC 2.0 (ndjson over the agent's stdin/stdout) and printed a
-// `{"sessionId": ...}` line for the dispatcher to persist. This port speaks the protocol
-// directly: the daemon spawns the agent command from a registry file (same
-// {"<name>": {"command": ..., "args": [...]}} format), runs initialize, session/new or
-// session/load, then session/prompt and waits for the stopReason. Protocol subset per the
-// lane contract: session/new, session/load, session/prompt, session/cancel, and the
-// session/update + session/request_permission notifications needed to detect completion.
-// The registry default mirrors the bench: bench/agents.stub.json next to the repo root.
+// ACP agent-session lane. The daemon speaks Agent Client Protocol JSON-RPC 2.0
+// (ndjson over the agent's stdin/stdout) itself: it spawns the command the
+// registry names (src/agents.ts), runs initialize, session/new or session/load,
+// then session/prompt and waits for the stopReason. While the turn runs it
+// answers the agent's permission requests from the job's policy and writes the
+// agent's messages and tool calls to the attempt's stdout log.
 
 import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { env, dbPath } from "./env.ts";
+import { dbPath } from "./env.ts";
 import * as q from "./queue.ts";
 import { Database } from "@cutils/sqlite";
+import { missingCommand, resolveAgentCommand } from "./agents.ts";
 // Effect v4 for the request/response lifetime: Effect.callback replaces the
 // hand-rolled 10ms poll loop, and acquireRelease scopes the agent process to
 // the session turn. Deep function-style imports, like daemon.ts.
@@ -24,30 +20,11 @@ import type { Effect } from "effect/Effect";
 
 export const PROTOCOL_VERSION = 1;
 
-export interface AgentSpec {
-  command: string;
-  args: string[];
-}
-
 export interface AcpOutcome {
   sessionId: string;
   stopReason: string;
   promptError: string | null;
   exitCode: number | null;
-}
-
-// Registry lookup: a JSON file mapping agent names to {command, args}. Resolve order
-// mirrors the Python lane: explicit --registry beats the default next to the repo root.
-export function loadRegistry(p: string | null): Record<string, AgentSpec> {
-  const file = p === null || p === "" ? path.resolve("bench", "agents.stub.json") : path.resolve(p);
-  const text = fs.readFileSync(file, "utf8");
-  const raw = JSON.parse(text) as Record<string, { command: string; args?: string[] }>;
-  const out: Record<string, AgentSpec> = {};
-  for (const name of Object.keys(raw)) {
-    const spec = raw[name];
-    out[name] = { command: spec.command, args: spec.args === undefined ? [] : spec.args };
-  }
-  return out;
 }
 
 // JSON-RPC 2.0 framing types. scriptc subset: concrete, no unions with undefined members.
@@ -62,10 +39,19 @@ export interface RpcNotification {
   params: Record<string, unknown>;
 }
 
+// A call the agent makes on us. The id is echoed back untouched: JSON-RPC
+// allows numbers and strings.
+export interface RpcRequest {
+  id: unknown;
+  method: string;
+  params: Record<string, unknown>;
+}
+
 // One newline-delimited JSON-RPC message off the agent's stdout, tagged by shape.
 export interface AgentMessage {
   response: RpcResponse | null;
   notification: RpcNotification | null;
+  request: RpcRequest | null;
 }
 
 export function parseAgentLine(line: string): AgentMessage | null {
@@ -90,11 +76,16 @@ export function parseAgentLine(line: string): AgentMessage | null {
         error: err === undefined || err === null ? null : { code: err.code, message: err.message },
       },
       notification: null,
+      request: null,
     };
   }
   if (msg["method"] !== undefined) {
     const params = msg["params"] as Record<string, unknown> | undefined;
-    return { response: null, notification: { method: msg["method"] as string, params: params === undefined ? {} : params } };
+    const body: Record<string, unknown> = params === undefined ? {} : params;
+    if (hasId) {
+      return { response: null, notification: null, request: { id: msg["id"], method: msg["method"] as string, params: body } };
+    }
+    return { response: null, notification: { method: msg["method"] as string, params: body }, request: null };
   }
   return null;
 }
@@ -105,6 +96,35 @@ export function stopReasonOf(result: Record<string, unknown> | null): string {
     return result["stopReason"];
   }
   return "end_turn";
+}
+
+// How the daemon answers session/request_permission. Nobody is watching a queued
+// session, so the default refuses; a job opts into "allow" at enqueue.
+export const PERMISSION_REJECT = "reject";
+export const PERMISSION_ALLOW = "allow";
+
+export interface PermissionOption {
+  optionId: string;
+  kind: string;
+}
+
+// The option to select for a policy: the one-time choice before the persistent
+// one. null means no option fits, which is answered as "cancelled".
+export function choosePermission(policy: string, options: PermissionOption[]): PermissionOption | null {
+  const wanted: string[] = policy === PERMISSION_ALLOW ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"];
+  for (const kind of wanted) {
+    for (const o of options) {
+      if (o.kind === kind) {
+        return o;
+      }
+    }
+  }
+  return null;
+}
+
+export interface PermissionDecision {
+  decision: string;
+  title: string;
 }
 
 interface PendingSlot {
@@ -134,8 +154,9 @@ function mapResponse<A>(f: (r: RpcResponse) => A): (self: Effect<RpcResponse, Er
 }
 
 // Minimal ACP client over a child process's stdin/stdout. The daemon calls request()
-// (fire and await), notify() and reads agent notifications through the onNotification
-// callback; session/update chunks are ignored beyond completion detection.
+// (fire and await) and notify(), reads agent notifications through the
+// onNotification callback, and learns about permission answers through
+// onPermission.
 export class AcpClient {
   private proc: cp.ChildProcess;
   private nextId = 1;
@@ -144,6 +165,9 @@ export class AcpClient {
   private pending = new Map<number, PendingSlot>();
   private buffer = "";
   private closed = false;
+  private cancelled = false;
+  permission: string = PERMISSION_REJECT;
+  onPermission: ((d: PermissionDecision) => void) | null = null;
 
   constructor(proc: cp.ChildProcess, onNotification: (n: RpcNotification) => void) {
     this.proc = proc;
@@ -191,7 +215,41 @@ export class AcpClient {
         }
       } else if (msg.notification !== null) {
         onNotification(msg.notification);
+      } else if (msg.request !== null) {
+        this.answer(msg.request);
       }
+    }
+  }
+
+  // Every request from the agent gets an answer: an unanswered one stalls the
+  // turn until the prompt timeout. We advertise no client capabilities, so
+  // anything but a permission request is an unknown method.
+  private answer(req: RpcRequest): void {
+    try {
+      if (req.method !== "session/request_permission") {
+        this.send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "method not found: " + req.method } });
+        return;
+      }
+      const raw = req.params["options"] as PermissionOption[] | undefined;
+      const options: PermissionOption[] = raw === undefined || raw === null ? [] : raw;
+      const picked = this.cancelled ? null : choosePermission(this.permission, options);
+      const outcome: Record<string, unknown> = {};
+      if (picked === null) {
+        outcome["outcome"] = "cancelled";
+      } else {
+        outcome["outcome"] = "selected";
+        outcome["optionId"] = picked.optionId;
+      }
+      this.send({ jsonrpc: "2.0", id: req.id, result: { outcome: outcome } });
+      const listener = this.onPermission;
+      if (listener !== null) {
+        const call = req.params["toolCall"] as Record<string, unknown> | undefined;
+        const title = call === undefined || call === null || typeof call["title"] !== "string" ? "" : String(call["title"]);
+        const decision = picked === null ? "cancelled" : picked.kind.startsWith("allow") ? "allowed" : "rejected";
+        listener({ decision: decision, title: title });
+      }
+    } catch {
+      // the agent is gone; the pending prompt fails through failAll
     }
   }
 
@@ -325,7 +383,9 @@ export class AcpClient {
   }
 
   cancel(sessionId: string): boolean {
-    // Best-effort notification, like the Python _acp_cancel: failures are swallowed.
+    // Best-effort notification: failures are swallowed. Permission requests that
+    // arrive from here on are answered "cancelled", as the protocol requires.
+    this.cancelled = true;
     try {
       this.notify("session/cancel", { sessionId: sessionId });
       return true;
@@ -335,27 +395,13 @@ export class AcpClient {
   }
 }
 
-// Resolve the agent command. COORDINATE_ACP_CMD ("node /path/to/agent.js", shlex-free:
-// split on spaces) overrides the registry, mirroring the env override the Python daemon
-// used for its fleet-acp wrapper.
-export function agentCommand(spec: AgentSpec): string[] {
-  const override = env("ACP_CMD");
-  if (override !== null && override !== "") {
-    return override.split(" ").filter((t) => t !== "");
-  }
-  const out: string[] = [spec.command];
-  for (const a of spec.args) {
-    out.push(a);
-  }
-  return out;
-}
-
 export interface AcpPayload {
   agent: string;
   cwd: string;
   prompt: string;
   registry: string | null;
   session: string | null;
+  permission: string;
 }
 
 export function isAcpPayload(p: q.Payload): boolean {
@@ -370,6 +416,7 @@ export function acpPayloadOf(p: q.Payload): AcpPayload {
     prompt: String(r["prompt"]),
     registry: (r["registry"] === undefined ? null : String(r["registry"])) || null,
     session: (r["session"] === undefined || r["session"] === null ? null : String(r["session"])) || null,
+    permission: r["permission"] === PERMISSION_ALLOW ? PERMISSION_ALLOW : PERMISSION_REJECT,
   };
 }
 
@@ -386,32 +433,60 @@ export interface AcpHandle {
   exitCode: number | null;
   failure: string | null;
   sessionId: string | null;
+  rejected: number;
 }
 
-// startAcpJob: the daemon-side lane entry (port of daemon.py spawn_acp + the client loop
-// that used to live in the fleet-acp wrapper). Spawns the agent synchronously (detached,
-// own process group, stdin/stdout pipes), persists the pid in <db-dir>/pids/<jid>.agent,
-// then runs initialize -> session/new|session/load -> session/prompt on the returned
-// promise. The sessionId is persisted into the job payload the moment it exists
-// (q.setSession) so a restarted dispatcher resumes the SAME session via session/load.
-// Completion is the prompt response (stopReason); `settled` flips when the turn ends.
+// The text a session/update adds to the attempt's log: message chunks verbatim,
+// one line per tool call. Everything else (thoughts, plans, progress) is left out.
+export function updateText(params: Record<string, unknown>, atLineStart: boolean): string {
+  const update = params["update"] as Record<string, unknown> | undefined;
+  if (update === undefined || update === null) {
+    return "";
+  }
+  const kind = update["sessionUpdate"];
+  if (kind === "agent_message_chunk") {
+    const content = update["content"] as Record<string, unknown> | undefined;
+    if (content === undefined || content === null || typeof content["text"] !== "string") {
+      return "";
+    }
+    return String(content["text"]);
+  }
+  if (kind === "tool_call" && typeof update["title"] === "string") {
+    return (atLineStart ? "" : "\n") + "[tool] " + String(update["title"]) + "\n";
+  }
+  return "";
+}
+
+// startAcpJob: the daemon-side lane entry. Spawns the agent synchronously
+// (detached, own process group, stdin/stdout pipes), persists the pid in
+// <db-dir>/pids/<jid>.agent, then runs initialize -> session/new|session/load ->
+// session/prompt in the background. The sessionId is persisted into the job
+// payload the moment it exists (q.setSession) so a restarted dispatcher resumes
+// the SAME session via session/load. Completion is the prompt response
+// (stopReason); `settled` flips when the turn ends. Both descriptors are owned
+// here: they are closed on every path, including a throw.
 export function startAcpJob(
   db: Database,
   jid: number,
   owner: string,
   payload: AcpPayload,
   jobEnv: Record<string, string>,
-  stderrFd: number | null = null,
+  logs: { stdoutFd: number; stderrFd: number } | null = null,
 ): AcpHandle {
-  const registry = loadRegistry(payload.registry);
-  const spec = registry[payload.agent];
-  if (spec === undefined) {
-    if (stderrFd !== null) {
-      fs.closeSync(stderrFd);
+  let cmd: string[];
+  try {
+    cmd = resolveAgentCommand(payload.agent, payload.registry);
+    if (!fs.existsSync(payload.cwd)) {
+      throw new Error("working directory does not exist: " + payload.cwd);
     }
-    throw new Error("unknown acp agent: " + payload.agent);
+    const missing = missingCommand(payload.agent, cmd[0]);
+    if (missing !== null) {
+      throw new Error("acp agent " + payload.agent + ": " + missing);
+    }
+  } catch (e) {
+    closeLogs(logs);
+    throw e;
   }
-  const cmd = agentCommand(spec);
   const pidfile = agentPidFile(jid);
   fs.mkdirSync(path.dirname(pidfile), { recursive: true });
   try {
@@ -423,7 +498,7 @@ export function startAcpJob(
   // agent's stdout stays a pipe because it carries the JSON-RPC stream. The
   // two spawn forms stay separate: scriptc lowers each stdio literal form.
   const proc =
-    stderrFd === null
+    logs === null
       ? cp.spawn(cmd[0], cmd.slice(1), {
           cwd: payload.cwd,
           detached: true,
@@ -434,14 +509,18 @@ export function startAcpJob(
           cwd: payload.cwd,
           detached: true,
           env: jobEnv,
-          stdio: ["pipe", "pipe", stderrFd],
+          stdio: ["pipe", "pipe", logs.stderrFd],
         });
-  if (stderrFd !== null) {
-    // The parent's copy closes right after the spawn; the child holds its own.
-    fs.closeSync(stderrFd);
-  }
+  // Attached before the pid check: a failed spawn still emits 'error' on the
+  // next tick, and an unhandled one crashes the daemon.
+  proc.on("error", (_err: Error) => {});
   if (proc.pid === undefined || proc.pid === null) {
+    closeLogs(logs);
     throw new Error("acp agent spawn failed: " + cmd[0]);
+  }
+  if (logs !== null) {
+    // The parent's copy closes right after the spawn; the child holds its own.
+    fs.closeSync(logs.stderrFd);
   }
   try {
     fs.writeFileSync(pidfile, String(proc.pid) + "\n");
@@ -449,15 +528,46 @@ export function startAcpJob(
     // the pidfile is best-effort for the reaper
   }
   q.setProc(db, jid, owner, proc.pid);
+  // Output is recorded only once the prompt is sent: session/load replays the
+  // earlier turns as updates, and those are already in an earlier attempt's log.
+  let capturing = false;
+  let atLineStart = true;
+  const client = new AcpClient(proc, (n) => {
+    if (!capturing || logs === null || n.method !== "session/update") {
+      return;
+    }
+    const text = updateText(n.params, atLineStart);
+    if (text === "") {
+      return;
+    }
+    atLineStart = text.endsWith("\n");
+    try {
+      fs.writeSync(logs.stdoutFd, text);
+    } catch {
+      // capture is best effort, as for command jobs
+    }
+  });
   const handle: AcpHandle = {
     proc,
-    client: new AcpClient(proc, (_n) => {}),
+    client: client,
     jid,
     settled: false,
     done: false,
     exitCode: null,
     failure: null,
     sessionId: payload.session,
+    rejected: 0,
+  };
+  client.permission = payload.permission;
+  client.onPermission = (d: PermissionDecision) => {
+    if (d.decision === "rejected") {
+      handle.rejected = handle.rejected + 1;
+    }
+    try {
+      q.emit(db, jid, "permission", { decision: d.decision, title: d.title.slice(0, 120) });
+    } catch {
+      // a busy database must not take the daemon down from a stream callback
+    }
   };
   proc.on("exit", (code: number | null) => {
     handle.exitCode = code;
@@ -470,6 +580,7 @@ export function startAcpJob(
       gen(function* () {
         const stop = yield* gen(function* () {
           yield* handle.client.initializeEffect();
+          const resumed = payload.session !== null && payload.session !== "";
           if (payload.session !== null && payload.session !== "") {
             yield* handle.client.loadSessionEffect(payload.session, payload.cwd);
             handle.sessionId = payload.session;
@@ -478,6 +589,8 @@ export function startAcpJob(
             handle.sessionId = created;
             q.setSession(db, jid, owner, created);
           }
+          q.emit(db, jid, "acp_session", { agent: payload.agent, session: handle.sessionId, resumed: resumed });
+          capturing = true;
           return yield* handle.client.promptEffect(handle.sessionId === null ? "" : handle.sessionId, payload.prompt);
         });
         handle.done = true;
@@ -489,12 +602,90 @@ export function startAcpJob(
     } catch (e) {
       handle.failure = e instanceof Error ? e.message : String(e);
     } finally {
+      capturing = false;
+      if (logs !== null) {
+        try {
+          fs.closeSync(logs.stdoutFd);
+        } catch {
+          // already closed
+        }
+      }
       handle.settled = true;
       releaseAgent(proc, pidfile);
     }
   };
   void drive();
   return handle;
+}
+
+function closeLogs(logs: { stdoutFd: number; stderrFd: number } | null): void {
+  if (logs !== null) {
+    fs.closeSync(logs.stdoutFd);
+    fs.closeSync(logs.stderrFd);
+  }
+}
+
+// The outcome recorded on the job: the failure, plus a note when permission
+// requests were refused, because that is the usual reason an unattended agent
+// finishes without doing the work.
+export function acpOutcomeNote(h: AcpHandle): string | null {
+  if (h.rejected === 0) {
+    return h.failure;
+  }
+  const note = String(h.rejected) + " permission request(s) rejected; enqueue with --permission allow to grant them";
+  return h.failure === null ? note : h.failure + "; " + note;
+}
+
+export interface AgentCheck {
+  v: number;
+  agent: string;
+  ok: boolean;
+  command: string;
+  protocolVersion: number | null;
+  loadSession: boolean | null;
+  error: string | null;
+}
+
+// `coordinate acp check`: start the agent and run initialize only. No session is
+// created and no prompt is sent, so nothing is billed.
+export async function checkAgent(name: string, registry: string | null): Promise<AgentCheck> {
+  const report: AgentCheck = { v: 1, agent: name, ok: false, command: "", protocolVersion: null, loadSession: null, error: null };
+  let cmd: string[];
+  try {
+    cmd = resolveAgentCommand(name, registry);
+  } catch (e) {
+    report.error = e instanceof Error ? e.message : String(e);
+    return report;
+  }
+  report.command = cmd.join(" ");
+  const missing = missingCommand(name, cmd[0]);
+  if (missing !== null) {
+    report.error = missing;
+    return report;
+  }
+  const proc = cp.spawn(cmd[0], cmd.slice(1), { detached: true, stdio: ["pipe", "pipe", "inherit"] });
+  proc.on("error", (_err: Error) => {});
+  if (proc.pid === undefined || proc.pid === null) {
+    report.error = "spawn failed: " + cmd[0];
+    return report;
+  }
+  const client = new AcpClient(proc, (_n) => {});
+  try {
+    const r = await client.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }, 30000);
+    if (r.error !== null) {
+      report.error = "initialize failed: " + r.error.message;
+    } else if (r.result !== null) {
+      report.ok = true;
+      const version = r.result["protocolVersion"];
+      report.protocolVersion = typeof version === "number" ? version : null;
+      const caps = r.result["agentCapabilities"] as Record<string, unknown> | undefined;
+      report.loadSession = caps === undefined || caps === null ? false : caps["loadSession"] === true;
+    }
+  } catch (e) {
+    report.error = e instanceof Error ? e.message : String(e);
+  }
+  releaseAgent(proc, "");
+  return report;
 }
 
 // releaseAgent: terminate the agent's process group and drop its pidfile.
@@ -518,6 +709,9 @@ function releaseAgent(proc: cp.ChildProcess, pidfile: string): void {
     stdin.end();
   }
   proc.unref();
+  if (pidfile === "") {
+    return;
+  }
   try {
     fs.unlinkSync(pidfile);
   } catch {

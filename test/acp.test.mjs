@@ -38,6 +38,8 @@ async function freshQueue() {
   return await import("../src/queue.ts");
 }
 
+const agents = await import("../src/agents.ts");
+
 const STUB = path.resolve(import.meta.dirname, "..", "fixtures", "stub_acp_agent.mjs");
 
 function stubRegistry(dir) {
@@ -90,9 +92,9 @@ test("acp client runs a full turn against the stub agent", { timeout: 30000 }, a
   const acp = await freshDb();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "coord-acp-turn-"));
   const registry = stubRegistry(dir);
-  const specs = acp.loadRegistry(registry);
+  const specs = agents.loadRegistry(registry);
   assert.ok("stub" in specs);
-  const cmd = acp.agentCommand(specs["stub"]);
+  const cmd = agents.agentCommand(specs["stub"]);
   assert.equal(cmd[0], process.execPath);
 
   const cp = await import("node:child_process");
@@ -126,8 +128,8 @@ test("loadSession rejects an unknown session", { timeout: 15000 }, async () => {
   const acp = await freshDb();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "coord-acp-unk-"));
   const registry = stubRegistry(dir);
-  const specs = acp.loadRegistry(registry);
-  const cmd = acp.agentCommand(specs["stub"]);
+  const specs = agents.loadRegistry(registry);
+  const cmd = agents.agentCommand(specs["stub"]);
   const cp = await import("node:child_process");
   const proc = cp.spawn(cmd[0], cmd.slice(1), { cwd: dir, stdio: ["pipe", "pipe", "inherit"] });
   const client = new acp.AcpClient(proc, () => {});
