@@ -2,6 +2,8 @@
 
 Date: 2026-11-30. Input: `.agents/docs/research/concord-mcp-vs-coordinate.md` (delegate research, commit e1ad838 of concord) plus a read of `src/queue.ts`, `src/main.ts`, `test/mailbox.test.mjs` and `surfaces-design.md` at bb9e4a8. Scope: the entity mailbox only. Claims/overlap coordination and hook-based live delivery are other layers, covered below under "not now".
 
+Status 2026-11-30: items 1, 2, 3 and 5 are built, and item 4 as `acked_at` plus `inbox --ack`. Item 6 is not built. The gaps below describe the code before that work. Item 2 differs slightly from the text: the TTL counts from the later of insert and delivery time. Item 5 sends the line to any starting job with due mail, not only to woken ones.
+
 ## Where the mailbox stands
 
 Shipped in PR #28: `mailbox(owner_id, kind, payload, sender, dedupe_key, deliver_at, state, created_at, delivered_at)` with states pending/delivered/dead, CLI `send`/`inbox`, wake-on-send for `job:` owners, alarms via future `deliver_at`, dead-letter reaping and a 7-day delivered GC. Ten tests in `test/mailbox.test.mjs`.

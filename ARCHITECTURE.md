@@ -10,7 +10,7 @@ Reference material is in `.agents/docs/`. Requirements and assessments are in `o
 
 ## Requirements in one screen
 
-- No external long-running process (no Postgres, Redis, Kafka). The whole stack stays under 200 to 300MB of memory, and storage is bounded by TTL. (D) for jobs, events and logs: today only expired leases, expired entities and delivered mail are removed.
+- No external long-running process (no Postgres, Redis, Kafka). The whole stack stays under 200 to 300MB of memory, and storage is bounded by TTL. Finished jobs, their events and logs, dead mail and finished waits are deleted after `[retention] ttl` (30 days by default, `off` disables it); expired leases and entities and delivered mail have shorter limits.
 - The store survives kill -9 and reboot.
 - Agents keep working when the orchestrator stops: availability over consistency.
 - Soft concurrency caps per device (for example 12 total split 3+5+5). Surplus is queued, parked or rate limited, never dropped.
@@ -42,12 +42,12 @@ flowchart TB
 | Module | Responsibility | State | Interface |
 |---|---|---|---|
 | Scheduler | Queue, soft caps, global priority, park and wake, per-job time caps | built (SQLite), timecaps built | `enqueue`, `admit`, `park`, `wake`, `stats` |
-| Session store | Durable job and session records, TTL and GC | built (SQLite, WAL); cleanup removes leases, entities and delivered mail; removing old jobs, events and logs is (D) | `put`, `get`, `park`, `wake`, `expire` |
+| Session store | Durable job and session records, TTL and GC | built (SQLite, WAL); retention in `src/retention.ts` (`prune`, hourly in the daemon) | `put`, `get`, `park`, `wake`, `expire` |
 | Coordination | Machine, repo and tool slot leases, awaits, rate limits | built (leases, tool slots, `run`, seats, `wait-on`/`release`, the `send`/`inbox` mailbox, `agent register`); rate limits (D) | `acquire`, `release`, `await`, `signal` |
-| Dispatcher | Start, prompt, cancel, resume a session on a harness | shell jobs built; ACP agent-session lane built (`src/acp.ts`: the daemon speaks the protocol itself over the agent's stdio, no `fleet-acp` wrapper); tmux fallback (D) | `start`, `prompt`, `cancel`, `load`, `export_context` |
+| Dispatcher | Start, prompt, cancel, resume a session on a harness | shell jobs built; ACP agent-session lane built (`src/acp.ts`: the daemon speaks the protocol itself over the agent's stdio, no `fleet-acp` wrapper; `src/agents.ts` holds the agent list; permission requests are answered from the job's policy, reject by default); tmux fallback (D) | `start`, `prompt`, `cancel`, `load`, `export_context` |
 | Workspace | Give a job a working directory and release it | (D) T3 default, pass-through standalone | `prepare`, `release`, `describe` |
 | Connector | Reach other devices, publish device state, delegate | T3 linked environments | `connect`, `publish_state`, `delegate`, `read_remote` |
-| Observability | Events, alerts, `why`, `health`, per-job output capture, notifications | events table, `why`/`health`/`logs`/`tui`, `audit` and `session_drift` events built; alerts (D) `research/observability.md` | `emit`, `query`, `alert` |
+| Observability | Events, alerts, `why`, `health`, per-job output capture, notifications | events table, `why`/`health`/`logs`/`tui`, `metrics` (`src/metrics.ts`), adoption checks in `setup` and `doctor` (`src/adoption.ts`), `audit` and `session_drift` events built; alerts (D) `research/observability.md` | `emit`, `query`, `alert` |
 | Telemetry | Pseudonymous usage insights for the author, PostHog EU | (D) `research/telemetry.md` | `record`, `flush`, `status` |
 | Context | Shared notes and handoffs across harnesses and devices | git, T3 threads; (D) beads-style append-only files | `append`, `read`, `handoff` |
 | Improver | Tune config, prompts and plugins against the bench | (D) `research/self-improving-stack.md` | `propose`, `evaluate`, `promote`, `revert` |
@@ -68,7 +68,7 @@ XDG locations on Linux and macOS alike (the convention CLI tools such as uv and 
 | Logs | `~/.local/state/coordinate/logs/` (`<job>-<attempt>.stdout.log`, `<job>-<attempt>.stderr.log`) |
 | Runtime (pid files, locks, sockets) | `$XDG_RUNTIME_DIR/coordinate/`, else `~/.local/state/coordinate/run/` |
 
-The queue is state, not data or cache. It matters across restarts and it is not a user document. A TTL is meant to bound its size (D, see the requirements above). The Python version also read the legacy `~/.fleet/` files when the new ones were missing and copied them with `coordinate migrate`. The TypeScript version does not, on purpose.
+The queue is state, not data or cache. It matters across restarts and it is not a user document. The retention TTL bounds its size (see the requirements above). The Python version also read the legacy `~/.fleet/` files when the new ones were missing and copied them with `coordinate migrate`. The TypeScript version does not, on purpose.
 
 ## Telemetry
 
@@ -83,7 +83,7 @@ stateDiagram-v2
   queued --> running: claim (caps admit, deadline_at set)
   queued --> waiting: wait-on
   running --> waiting: wait-on
-  waiting --> queued: release, or mail sent to the job
+  waiting --> queued: release, or due mail for the job
   queued --> timed_out: budget already spent at claim
   running --> done: exit 0
   running --> failed: exit != 0 or spawn failure
@@ -105,7 +105,7 @@ A job that exits non-zero stays `failed` until `dead retry` requeues it. Only an
 
 The `jobs` row carries everything needed after a kill -9: `status`, `priority`, `run_at`, `lease_owner`, `lease_expires_at`, `waiting_on`, `attempts`, `max_attempts`, `max_runtime_s`, `runtime_used_s`, `deadline_at`, `claim_at`, `outcome`, `pgid`, `pidfile`, and the payload (including the durable ACP session id). The `leases` table holds weighted grants (machine, repo, `tool:<class>`) for jobs and external sessions; `concurrency_slots` is the older job-only table, kept for schema compatibility. Parked time does not consume a job's runtime budget.
 
-Each cmd attempt's stdout and stderr are captured into files under the state directory (`logs/<job>-<attempt>.stdout.log` and `logs/<job>-<attempt>.stderr.log`), and the `job_logs` table links job, attempt and the two paths. The daemon hands the descriptors to the child, so nothing is buffered in the daemon. ACP jobs keep stdout for the protocol stream and capture stderr only. Events carry the paths as pointers, never the output. `coordinate logs ID` reads the files, `coordinate why ID` explains the job's live state from the current rows, and `coordinate health --json` emits one fixed summary object.
+Each cmd attempt's stdout and stderr are captured into files under the state directory (`logs/<job>-<attempt>.stdout.log` and `logs/<job>-<attempt>.stderr.log`), and the `job_logs` table links job, attempt and the two paths. The daemon hands the descriptors to the child, so nothing is buffered in the daemon. For an ACP job the protocol runs over a pipe, and the daemon writes the agent's reply and tool calls to the stdout log. Events carry the paths as pointers, never the output. `coordinate logs ID` reads the files, `coordinate why ID` explains the job's live state from the current rows, and `coordinate health --json` emits one fixed summary object.
 
 A `settings` table (`key TEXT PRIMARY KEY, value TEXT NOT NULL`) holds the runtime-adjustable knobs. The machine and repo caps live there, written by `coordinate cap set` and read at claim time, so a cap change takes effect on the daemon's next claim with no daemon restart. Precedence at claim time is the stored setting, then `COORDINATE_CAP` / `COORDINATE_REPO_CAP`, then the built-in default.
 
@@ -148,7 +148,7 @@ Parked sessions and wake time were measured on the Python daemon only (M): 10,00
 `.agents/docs/python-retirement.md` is the historical inventory from before the port finished.
 
 - P1, runnable and installable: done. The CLI and daemon, the `COORDINATE_*` variables (with `FLEET_*` as a fallback), the `project_key` worktree fix, the release workflow, `install.sh` and `coordinate service install|uninstall|status` (systemd and launchd, not Windows) are in. `coordinate migrate` and the plugin runner were dropped.
-- P2, visibility and wakeups: partly done. Built: the events table, `events`, `why`, `health`, `logs`, `tui`, and the entity mailbox (`send`, `inbox`, an agent registry, dedupe keys, future `deliver_at` alarms, dead letters, and waking a parked job). Known mailbox gaps, with a fix plan in `.agents/docs/mailbox-v2-design.md`: mail sent before a job parks does not wake it, mail to a never-registered agent is dead-lettered at the next cleanup, any caller can read any inbox, and a woken job is not told that mail is waiting. (D) Alerts from the daemon (today `forward --exec`, as in `examples/ntfy-forward.sh`), telemetry with a first-run notice, and waits with a timeout and any-of.
+- P2, visibility and wakeups: partly done. Built: the events table, `events`, `why`, `health`, `logs`, `tui`, and the entity mailbox (`send`, `inbox`, an agent registry, dedupe keys, future `deliver_at` alarms, a 24 hour pending TTL before dead letters, waking a parked job whether the mail came before or after it parked, acknowledgements, a note to a starting job that mail is waiting, and an event for foreign inbox reads, which stay allowed because the boundary is cooperative; see `.agents/docs/mailbox-v2-design.md`). `metrics`, `wait`, `enqueue --follow`, `setup` and retention are also in. (D) Alerts from the daemon (today `forward --exec`, as in `examples/ntfy-forward.sh`), telemetry with a first-run notice, and waits with a timeout and any-of.
 - P3, re-adoption: the single-instance daemon row is built. (D) A detached ACP host, safe kills by pidfd and start time, and `orchestrator-kill` with 0 duplicate turns.
 - P4, multi-device (D): hub allowances, presence levels, a Workspace interface over T3.
 
