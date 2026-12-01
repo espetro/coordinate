@@ -25,7 +25,7 @@ function cfgMode(): string {
 function usage(): string {
   return (
     "usage: coordinate <verb> [args]\n" +
-    "verbs: enqueue, wait <id>, acp list|check, prune, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
+    "verbs: enqueue, wait <id>, acp list|check, metrics, prune, status [--self], jobs, wait-on <id> <event>, release <event>, cancel <id>, stats, cap [show|set --machine-cap N|--repo-cap N] [--force], events [--follow] [--since ID], forward [--exec CMD] [--once], dead retry <id>|--all, logs <id> [--attempt N] [--follow], why <id> [--json], health [--json], tui, daemon [restart], doctor, service install [--force]|uninstall|status\n" +
     "audit [--json] [--drift-only] classifies resident agent sessions as queued, seated, parked, unseated-t3 or ad-hoc; report-only\n" +
     "jobs [--status a,b] [--kind a,b] [--search TEXT] [--sort id|created|priority|status|runtime] [--asc|--desc] [--limit N] [--json] [--watch] prints a human table; --json emits one v1 job JSON object per line (see docs/machine-schema.md)\n" +
     "logs <id> prints the newest captured stdout and stderr; --attempt N reads that attempt, --json emits paths and byte counts, --follow tails new output\n" +
@@ -35,6 +35,7 @@ function usage(): string {
     "enqueue --acp <agent> --cwd <dir> --prompt <text> queues an agent session; --permission allow|reject answers the agent's tool requests (default reject), --registry FILE replaces the agent list\n" +
     "wait <id> [--timeout DUR] prints the job's output until it ends; exits 0 when done, 1 otherwise, 124 on timeout\n" +
     "prune [--older-than DUR] [--dry-run] [--vacuum] deletes finished jobs, events and logs past the retention period ([retention] ttl, default 30d)\n" +
+    "metrics [--since 24h|7d|all] [--json] reports the work the queue carried: jobs, wait and run times, seats, agent sessions, drift (default 7d)\n" +
     "acp list [--json] shows the agents --acp accepts; acp check <agent> runs the protocol handshake without sending a prompt\n" +
     "enqueue options:\n" +
     "  --cwd DIR           working directory for the job\n" +
@@ -1502,6 +1503,26 @@ async function main(): Promise<void> {
         spawn_audit: counts.spawn_audit,
       }) + "\n",
     );
+  } else if (verb === "metrics") {
+    let window = "7d";
+    let asJson = false;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === "--json") {
+        asJson = true;
+      } else if (rest[i] === "--since") {
+        i = i + 1;
+        window = i < rest.length ? rest[i] : "";
+      } else {
+        fail("metrics: unknown argument " + rest[i]);
+      }
+    }
+    const windowS = window === "all" ? null : parseDurationSecs(window);
+    if (window !== "all" && (windowS === null || windowS <= 0)) {
+      fail("metrics --since: expected a duration such as 24h or 7d, or all");
+    }
+    const { collectMetrics, renderMetrics } = await import("./metrics.ts");
+    const report = collectMetrics(db, windowS);
+    process.stdout.write(asJson ? JSON.stringify(report) + "\n" : renderMetrics(report, window));
   } else if (verb === "stats") {
     process.stdout.write(JSON.stringify(q.stats(db)) + "\n");
   } else if (verb === "dead") {
