@@ -7,3 +7,4 @@ benchmarks/real-agents/sessions/
 /coordinate-*
 .DS_Store
 site/
+.agents/plans/
