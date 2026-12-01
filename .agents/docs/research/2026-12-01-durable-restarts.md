@@ -118,6 +118,16 @@ Gaps and lessons:
 4. Build the host, with adoption in the daemon before the first reap. Bench scenarios from the readoption design.
 5. Ship the host as its own versioned artifact. Only then describe hot upgrades in the docs.
 
+## Measured: the service handoff on launchd
+
+CI beta v0.5.0-beta.1 (darwin-arm64 asset, checksum verified), run as a throwaway launchd agent (label `sh.coordinate.betatest`, private database, plist with `AbandonProcessGroup` and `KeepAlive` on non-zero exit), macOS 27.2 arm64, 2026-12-01 (M):
+
+1. A `sleep 300` job was running under the keeper.
+2. Replacing the daemon's binary file: the daemon logged the change and exited with 75 (`last exit code = 75: EX_TEMPFAIL`), launchd started the new daemon (new pid, `runs = 2`), the keeper kept its pid, and the job stayed `running` on attempt 1 with a `run_adopted` event.
+3. `launchctl bootout` of the agent: the keeper and the job survived. `bootstrap` again: the new daemon adopted the job a second time, attempt still 1.
+
+Not covered: Linux systemd (`KillMode=process`, `Restart=on-failure` with exit 75) has no test beyond the generated unit text. The live installation (`sh.coordinate.daemon`) was not touched.
+
 ## Verifying interruption accounting later
 
 Not shipped: charging no attempt for a daemon-caused interruption, and a draining stop. The model is built so the change is small and checkable when it comes.
