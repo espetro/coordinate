@@ -3,6 +3,7 @@
 // spawned as a child process, so framing, session persistence and resume run against
 // the real stdio JSON-RPC path.
 import { test } from "node:test";
+import { setInterval } from "node:timers/promises";
 import * as assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -51,7 +52,11 @@ function stubRegistry(dir) {
 // wait until fn() returns non-null-ish
 async function waitFor(fn, ms = 15000, step = 50) {
   const deadline = Date.now() + ms;
-  for (;;) {
+  const first = fn();
+  if (first) {
+    return first;
+  }
+  for await (const _tick of setInterval(step)) {
     const v = fn();
     if (v) {
       return v;
@@ -59,8 +64,8 @@ async function waitFor(fn, ms = 15000, step = 50) {
     if (Date.now() > deadline) {
       return null;
     }
-    await new Promise((r) => setTimeout(r, step));
   }
+  return null;
 }
 
 test("parseAgentLine: responses, notifications and noise", async () => {

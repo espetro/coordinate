@@ -6,6 +6,7 @@
 // The Python test drives queue.reap() directly with a live child in its own process group and
 // asserts the reaper kills that group before the job is requeued.
 import { test } from "node:test";
+import { setInterval } from "node:timers/promises";
 import * as assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -26,9 +27,10 @@ function groupAlive(pgid) {
 
 async function waitFor(pred, ms, step = 50) {
   const end = Date.now() + ms;
-  while (Date.now() < end) {
+  if (await pred()) return true;
+  for await (const _tick of setInterval(step)) {
+    if (Date.now() >= end) break;
     if (await pred()) return true;
-    await new Promise((res) => setTimeout(res, step));
   }
   return await pred();
 }

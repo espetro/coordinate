@@ -9,6 +9,7 @@
 // stop only the child they started (by handle). Job process groups are killed by the pgids
 // recorded in that private DB.
 import { test } from "node:test";
+import { setInterval } from "node:timers/promises";
 import * as assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -88,9 +89,10 @@ function startDaemon(r, env = {}) {
 
 async function waitFor(pred, ms, step = 100) {
   const end = Date.now() + ms;
-  while (Date.now() < end) {
+  if (pred()) return true;
+  for await (const _tick of setInterval(step)) {
+    if (Date.now() >= end) break;
     if (pred()) return true;
-    await new Promise((res) => setTimeout(res, step));
   }
   return pred();
 }

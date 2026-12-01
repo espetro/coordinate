@@ -4,6 +4,7 @@
 // real daemon as child processes against a private rig, like test/parity/helpers.mjs.
 
 import { test } from "node:test";
+import { setInterval } from "node:timers/promises";
 import * as assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -12,7 +13,11 @@ import { rig, cli, one, rows } from "./helpers.mjs";
 // helpers.mjs has no waitFor; a local poller.
 async function waitFor(fn, ms = 30000, step = 100) {
   const deadline = Date.now() + ms;
-  for (;;) {
+  const first = fn();
+  if (first) {
+    return first;
+  }
+  for await (const _tick of setInterval(step)) {
     const v = fn();
     if (v) {
       return v;
@@ -20,8 +25,8 @@ async function waitFor(fn, ms = 30000, step = 100) {
     if (Date.now() > deadline) {
       return null;
     }
-    await new Promise((r) => setTimeout(r, step));
   }
+  return null;
 }
 
 const STUB = path.resolve(import.meta.dirname, "..", "..", "fixtures", "stub_acp_agent.mjs");

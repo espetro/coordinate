@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { setInterval } from "node:timers/promises";
 import "koffi";
 import "@cutils/sqlite/node-binding";
 
@@ -69,7 +70,7 @@ test("weighted semaphore: cost sums against the key limit", async () => {
   const { q, dir } = await freshDb();
   writeConfig(dir, '[slots]\n"tool:vitest:*" = 4\n');
   const db = q.connect();
-  for (const o of ["agent:a1", "agent:a2", "agent:a3"]) await regent(q, db, o);
+  await Promise.all(["agent:a1", "agent:a2", "agent:a3"].map((o) => regent(q, db, o)));
   const g1 = q.acquireLease(db, "tool:vitest:p", "agent:a1", 2);
   const g2 = q.acquireLease(db, "tool:vitest:p", "agent:a2", 2);
   assert.notEqual(g1, null);
@@ -89,7 +90,7 @@ test("FIFO waits drain in order when capacity frees", async () => {
   const { q, dir } = await freshDb();
   writeConfig(dir, '[slots]\n"tool:cargo:*" = 2\n');
   const db = q.connect();
-  for (const o of ["agent:a1", "agent:a2", "agent:a3"]) await regent(q, db, o);
+  await Promise.all(["agent:a1", "agent:a2", "agent:a3"].map((o) => regent(q, db, o)));
   const g = q.acquireLease(db, "tool:cargo:p", "agent:a1", 2);
   assert.notEqual(g, null);
   const w1 = q.enqueueWait(db, "tool:cargo:p", "agent:a2", 2, null);
@@ -109,7 +110,7 @@ test("no barging: a newcomer queues behind waiters even when units are free", as
   const { q, dir } = await freshDb();
   writeConfig(dir, '[slots]\n"tool:docker:*" = 3\n');
   const db = q.connect();
-  for (const o of ["agent:a1", "agent:a2", "agent:a3"]) await regent(q, db, o);
+  await Promise.all(["agent:a1", "agent:a2", "agent:a3"].map((o) => regent(q, db, o)));
   // one unit free (2 of 3 used), but a cost-2 waiter is already queued for the key
   q.acquireLease(db, "tool:docker:p", "agent:a1", 2);
   q.enqueueWait(db, "tool:docker:p", "agent:a2", 2, null);
@@ -123,7 +124,7 @@ test("wait deadlines expire the wait instead of granting", async () => {
   const { q, dir } = await freshDb();
   writeConfig(dir, '[slots]\n"tool:vitest:*" = 1\n');
   const db = q.connect();
-  for (const o of ["agent:a1", "agent:a2"]) await regent(q, db, o);
+  await Promise.all(["agent:a1", "agent:a2"].map((o) => regent(q, db, o)));
   q.acquireLease(db, "tool:vitest:p", "agent:a1", 1);
   const past = Date.now() / 1000 - 1;
   const w = q.enqueueWait(db, "tool:vitest:p", "agent:a2", 1, past);
@@ -136,7 +137,7 @@ test("cancelWait transitions queued waits and grants skip them", async () => {
   const { q, dir } = await freshDb();
   writeConfig(dir, '[slots]\n"tool:vitest:*" = 1\n');
   const db = q.connect();
-  for (const o of ["agent:a1", "agent:a2", "agent:a3"]) await regent(q, db, o);
+  await Promise.all(["agent:a1", "agent:a2", "agent:a3"].map((o) => regent(q, db, o)));
   q.acquireLease(db, "tool:vitest:p", "agent:a1", 1);
   const w1 = q.enqueueWait(db, "tool:vitest:p", "agent:a2", 1, null);
   const w2 = q.enqueueWait(db, "tool:vitest:p", "agent:a3", 1, null);
@@ -370,9 +371,13 @@ test("two concurrent heavy runs serialize on the semaphore", async () => {
   // loaded machine can exceed any fixed delay (M: flaky at 300ms with two ACP
   // agent jobs running on the host).
   let sawWait = false;
-  for (let i = 0; i < 40 && !sawWait; i++) {
-    await new Promise((res) => setTimeout(res, 100));
+  let ticks = 0;
+  for await (const _tick of setInterval(100)) {
     sawWait = /waiting for tool:vitest/.test(b.err());
+    ticks = ticks + 1;
+    if (sawWait || ticks >= 40) {
+      break;
+    }
   }
   assert.ok(sawWait, "the second run waits instead of double-booking");
   const ca = await a.done;
