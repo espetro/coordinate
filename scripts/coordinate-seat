@@ -39,4 +39,14 @@ if [ -z "$LABEL" ]; then
   LABEL="seat:${T3CODE_THREAD_ID:-unknown}"
 fi
 
-exec coordinate run --key "$KEY" --cost "$COST" --fail-fast --label "$LABEL" -- "$@"
+# Hosts launched from a desktop session may not have the install directory on
+# PATH, so fall back to the binary installed next to this script.
+BIN="${COORDINATE_BIN:-}"
+if [ -z "$BIN" ]; then
+  BIN="$(command -v coordinate 2>/dev/null || true)"
+fi
+if [ -z "$BIN" ]; then
+  BIN="$(dirname -- "$0")/coordinate"
+fi
+
+exec "$BIN" run --key "$KEY" --cost "$COST" --fail-fast --label "$LABEL" -- "$@"
