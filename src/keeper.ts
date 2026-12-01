@@ -95,15 +95,18 @@ function startRun(dir: string, spec: SpawnSpec, held: Map<string, Held>): void {
   let proc: cp.ChildProcess;
   try {
     const cmd = spec.shell !== "" ? [SH, "-c", spec.shell] : spec.argv;
-    const stdio: ("ignore" | "pipe" | "inherit" | number)[] = acp
-      ? ["pipe", "pipe", errFd === -1 ? "ignore" : errFd]
-      : ["ignore", outFd === -1 ? "ignore" : outFd, errFd === -1 ? "ignore" : errFd];
-    proc = cp.spawn(cmd[0], cmd.slice(1), {
-      cwd: spec.cwd === null ? undefined : spec.cwd,
-      detached: true,
-      env: spec.env,
-      stdio,
-    });
+    const cwd = spec.cwd === null ? undefined : spec.cwd;
+    // Each stdio form is spelled out: scriptc lowers literal forms only.
+    if (acp) {
+      proc =
+        errFd === -1
+          ? cp.spawn(cmd[0], cmd.slice(1), { cwd: cwd, detached: true, env: spec.env, stdio: ["pipe", "pipe", "ignore"] })
+          : cp.spawn(cmd[0], cmd.slice(1), { cwd: cwd, detached: true, env: spec.env, stdio: ["pipe", "pipe", errFd] });
+    } else {
+      const stdio: ("ignore" | "inherit" | number)[] = ["ignore", outFd === -1 ? "ignore" : outFd, errFd === -1 ? "ignore" : errFd];
+      const opts = { cwd: cwd, detached: true, env: spec.env, stdio };
+      proc = cp.spawn(cmd[0], cmd.slice(1), opts);
+    }
   } catch (e) {
     writeStarted(dir, 0, String(e));
     writeExit(dir, null, null, String(e));
