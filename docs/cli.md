@@ -157,7 +157,7 @@ By default, the owner is the process that called the CLI. Keep that shell or wra
 | `--wait-on <event>` | Park the job immediately until `release <event>`. Finishing a job releases only its `tool:` slot waiters, so a `--wait-on` job needs an explicit release |
 | `--acp <agent>` | Enqueue an ACP job for this agent instead of a command (needs `--cwd` and `--prompt`) |
 | `--prompt <text>` | Prompt text for `--acp` jobs |
-| `--registry <file>` | ACP agent registry JSON, `{"<name>": {"command": ..., "args": [...]}}`. Default: `bench/agents.stub.json` relative to the daemon's cwd |
+| `--registry <file>` | ACP agent registry JSON, `{"<name>": {"command": ..., "args": [...]}}`. The default path, `bench/agents.stub.json` under the daemon's working directory, is not shipped, so pass this option |
 
 ## Sessions, seats and drift
 
@@ -198,7 +198,7 @@ coordinate run --key machine:laptop --cost 1 --fail-fast --label "t3:<thread>" -
 | `COORDINATE_REPO_CAP` | 1 | Jobs running at once per repo key |
 | `COORDINATE_MACHINE` | `laptop` | Name of this machine |
 | `COORDINATE_LEASE_S` | 30 | Seconds before a silent job counts as dead |
-| `COORDINATE_ACP_CMD` | (unset) | Overrides the registry: the full agent command line (space separated) spawned for every `--acp` job |
+| `COORDINATE_ACP_CMD` | (unset) | Replaces the command from the registry with this command line (split on spaces) for every `--acp` job. The registry file must still load and list the agent |
 | `COORDINATE_OBSERVABILITY` | (unset) | Overrides `[observability] mode` in config.toml: `queue-only` or `full` |
 
 ## ACP agent sessions
