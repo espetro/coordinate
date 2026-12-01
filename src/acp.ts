@@ -125,6 +125,9 @@ export function choosePermission(policy: string, options: PermissionOption[]): P
 export interface PermissionDecision {
   decision: string;
   title: string;
+  // true when the answer was already journaled by an earlier daemon: count it,
+  // but do not record it again.
+  replayed: boolean;
 }
 
 interface PendingSlot {
@@ -158,7 +161,13 @@ function mapResponse<A>(f: (r: RpcResponse) => A): (self: Effect<RpcResponse, Er
 // onNotification callback, and learns about permission answers through
 // onPermission.
 export class AcpClient {
-  private proc: cp.ChildProcess;
+  private proc: cp.ChildProcess | null;
+  // Journal-backed runs have no child process: bytes arrive through feed() and
+  // leave through the writer.
+  private writer: ((line: string) => void) | null = null;
+  private onNote: (n: RpcNotification) => void;
+  // Ids of agent requests already answered in the journal (adoption only).
+  answered = new Set<number>();
   private nextId = 1;
   // A Map, not a Record: `delete map.get(key)` compiles under scriptc where
   // `delete obj[numberKey]` is SC1090, and the daemon needs this file static.
@@ -169,9 +178,10 @@ export class AcpClient {
   permission: string = PERMISSION_REJECT;
   onPermission: ((d: PermissionDecision) => void) | null = null;
 
-  constructor(proc: cp.ChildProcess, onNotification: (n: RpcNotification) => void) {
+  constructor(proc: cp.ChildProcess | null, onNotification: (n: RpcNotification) => void) {
     this.proc = proc;
-    const stdout = proc.stdout;
+    this.onNote = onNotification;
+    const stdout = proc === null ? null : proc.stdout;
     if (stdout !== null && stdout !== undefined) {
       stdout.setEncoding("utf8");
       stdout.on("data", (chunk: string) => {
@@ -187,6 +197,59 @@ export class AcpClient {
         this.failAll("agent stdout error");
       });
     }
+  }
+
+  // Journal transport: where outgoing lines go, and how incoming bytes and the
+  // end of the stream arrive.
+  attachWriter(w: (line: string) => void): void {
+    this.writer = w;
+  }
+
+  feed(chunk: string): void {
+    this.buffer = this.buffer + chunk;
+    this.drain(this.onNote);
+  }
+
+  endOfStream(reason: string): void {
+    this.closed = true;
+    this.failAll(reason);
+  }
+
+  // Adoption: a request whose line is already in the journal. The response may
+  // already be in the output, so the slot exists before the replay is fed.
+  expect(rid: number): void {
+    this.pending.set(rid, { resolved: false, response: null, resume: null });
+    if (rid >= this.nextId) {
+      this.nextId = rid + 1;
+    }
+  }
+
+  awaitEffect(rid: number, method: string, timeoutMs: number): Effect<RpcResponse, Error> {
+    const slot = this.pending.get(rid);
+    if (slot === undefined) {
+      return failRequest(method + " has no pending request");
+    }
+    return callback<RpcResponse, Error>((resume) => {
+      if (slot.resolved && slot.response !== null) {
+        this.pending.delete(rid);
+        resume(succeed(slot.response));
+        return;
+      }
+      slot.resume = resume;
+      const timer: NodeJS.Timeout = setTimeout(() => {
+        const current = this.pending.get(rid);
+        if (current !== undefined && !current.resolved) {
+          current.resolved = true;
+          this.pending.delete(rid);
+          if (current.resume !== null) {
+            const r = current.resume;
+            current.resume = null;
+            r(failRequest(method + " timed out"));
+          }
+        }
+      }, timeoutMs);
+      timer.unref();
+    });
   }
 
   private drain(onNotification: (n: RpcNotification) => void): void {
@@ -230,6 +293,7 @@ export class AcpClient {
         this.send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "method not found: " + req.method } });
         return;
       }
+      const already = typeof req.id === "number" && this.answered.has(req.id);
       const raw = req.params["options"] as PermissionOption[] | undefined;
       const options: PermissionOption[] = raw === undefined || raw === null ? [] : raw;
       const picked = this.cancelled ? null : choosePermission(this.permission, options);
@@ -240,13 +304,15 @@ export class AcpClient {
         outcome["outcome"] = "selected";
         outcome["optionId"] = picked.optionId;
       }
-      this.send({ jsonrpc: "2.0", id: req.id, result: { outcome: outcome } });
+      if (!already) {
+        this.send({ jsonrpc: "2.0", id: req.id, result: { outcome: outcome } });
+      }
       const listener = this.onPermission;
       if (listener !== null) {
         const call = req.params["toolCall"] as Record<string, unknown> | undefined;
         const title = call === undefined || call === null || typeof call["title"] !== "string" ? "" : String(call["title"]);
         const decision = picked === null ? "cancelled" : picked.kind.startsWith("allow") ? "allowed" : "rejected";
-        listener({ decision: decision, title: title });
+        listener({ decision: decision, title: title, replayed: already });
       }
     } catch {
       // the agent is gone; the pending prompt fails through failAll
@@ -270,7 +336,15 @@ export class AcpClient {
   }
 
   private send(msg: Record<string, unknown>): void {
-    const stdin = this.proc.stdin;
+    const w = this.writer;
+    if (w !== null) {
+      if (this.closed) {
+        throw new Error("agent stdin closed");
+      }
+      w(JSON.stringify(msg) + "\n");
+      return;
+    }
+    const stdin = this.proc === null ? null : this.proc.stdin;
     if (stdin === null || stdin === undefined || this.closed) {
       throw new Error("agent stdin closed");
     }
@@ -425,7 +499,9 @@ export function agentPidFile(jid: number): string {
 }
 
 export interface AcpHandle {
-  proc: cp.ChildProcess;
+  // null when the keeper holds the agent: then `pid` is the only handle.
+  proc: cp.ChildProcess | null;
+  pid: number;
   client: AcpClient;
   jid: number;
   settled: boolean;
@@ -549,6 +625,7 @@ export function startAcpJob(
   });
   const handle: AcpHandle = {
     proc,
+    pid: proc.pid,
     client: client,
     jid,
     settled: false,
@@ -559,16 +636,7 @@ export function startAcpJob(
     rejected: 0,
   };
   client.permission = payload.permission;
-  client.onPermission = (d: PermissionDecision) => {
-    if (d.decision === "rejected") {
-      handle.rejected = handle.rejected + 1;
-    }
-    try {
-      q.emit(db, jid, "permission", { decision: d.decision, title: d.title.slice(0, 120) });
-    } catch {
-      // a busy database must not take the daemon down from a stream callback
-    }
-  };
+  client.onPermission = permissionRecorder(db, jid, handle);
   proc.on("exit", (code: number | null) => {
     handle.exitCode = code;
   });
@@ -628,6 +696,23 @@ function closeLogs(logs: { stdoutFd: number; stderrFd: number } | null): void {
 // The outcome recorded on the job: the failure, plus a note when permission
 // requests were refused, because that is the usual reason an unattended agent
 // finishes without doing the work.
+// The permission callback shared by the direct and the keeper-backed lanes.
+export function permissionRecorder(db: Database, jid: number, handle: AcpHandle): (d: PermissionDecision) => void {
+  return (d: PermissionDecision) => {
+    if (d.decision === "rejected") {
+      handle.rejected = handle.rejected + 1;
+    }
+    if (d.replayed) {
+      return;
+    }
+    try {
+      q.emit(db, jid, "permission", { decision: d.decision, title: d.title.slice(0, 120) });
+    } catch {
+      // a busy database must not take the daemon down from a stream callback
+    }
+  };
+}
+
 export function acpOutcomeNote(h: AcpHandle): string | null {
   if (h.rejected === 0) {
     return h.failure;
