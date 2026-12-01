@@ -291,9 +291,9 @@ async function main(): Promise<void> {
   if (verb === "daemon") {
     if (rest[0] === "restart") {
       // Explicit upgrade handoff: spawn a replacement daemon from this binary,
-      // then SIGTERM the running one. Safe at any time by the durability
-      // contract; the implicit surface (binary-change auto-swap in the daemon)
-      // covers package-manager upgrades with no command at all.
+      // then SIGTERM the running one. Running jobs are interrupted when their
+      // leases expire (see upgrade.ts), so restart when none is running. The
+      // daemon's binary-change swap covers package-manager upgrades.
       const db2 = q.connect();
       const { restartDaemon } = await import("./upgrade.ts");
       const r = restartDaemon(db2, process.execPath);

@@ -2,9 +2,11 @@
 // belongs to external package managers (mise/brew — their versioned-prefix
 // installs never overwrite a mapped binary in place, so the macOS SIGKILL
 // gotcha does not exist there) or to install.sh for curl-pipe users.
-// The handoff itself is coordination-free by design: the durability contract
-// (detached children, lease expiry, orphan reaping, ACP session resume)
-// absorbs the gap, so a restart is just start-the-new + stop-the-old.
+// The handoff is just start-the-new + stop-the-old, with no coordination. The
+// queue survives it, but running jobs do not carry on: the new daemon cannot
+// re-adopt them, so when their leases expire it kills their process groups and
+// requeues those with attempts left (ACP jobs resume their session). A job with
+// no attempt left becomes dead. Restart when no job is running.
 
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -40,7 +42,7 @@ export function spawnDaemon(bin: string): number | null {
 // spawned BEFORE the old process is signalled: overlap is harmless (singleton
 // takeover hands off the row; a cleanly stopping daemon now releases it
 // explicitly) and the gap-free ordering means the queue is never without a
-// dispatcher. SIGTERM is safe by design — children detach, jobs resume.
+// dispatcher. The effect on running jobs is described at the top of this file.
 export function restartDaemon(db: Database, bin: string): { action: string; oldPid: number | null; newPid: number | null } {
   // Only a fresh heartbeat proves the recorded pid is still our daemon: a
   // stale row may name a pid the OS has since given to an unrelated process.

@@ -386,8 +386,8 @@ export async function run(): Promise<void> {
   // manager swap (mise/brew/install.sh) changes the inode or contents; once
   // the change is stable across two checks the daemon spawns its replacement
   // and exits through the normal stop path — so `mise upgrade` alone is the
-  // whole upgrade procedure. Safe by the durability contract. Opt out with
-  // COORDINATE_NO_AUTO_UPGRADE=1.
+  // whole upgrade procedure. The swap does not wait for running jobs, which are
+  // then interrupted (see upgrade.ts). Opt out with COORDINATE_NO_AUTO_UPGRADE=1.
   const selfBin = path.basename(process.execPath).startsWith("coordinate") ? process.execPath : null;
   const fp0 = selfBin === null ? null : up.binFingerprint(selfBin);
   let fpPending: up.BinFingerprint | null = null;
