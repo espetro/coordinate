@@ -291,6 +291,12 @@ async function main(): Promise<void> {
   const verb = argv[0];
   const rest = argv.slice(1);
 
+  if (verb === "keeper") {
+    // Hidden: the process that holds running jobs across daemon restarts.
+    import("./keeper.ts").then((k) => k.runKeeper()).catch((e) => fail(String(e)));
+    return;
+  }
+
   if (verb === "daemon") {
     if (rest[0] === "restart") {
       // Explicit upgrade handoff: spawn a replacement daemon from this binary,
