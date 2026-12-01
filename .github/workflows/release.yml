@@ -43,6 +43,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Stamp CLI version
+        # src/version.ts is stamped by scripts/build-bin.sh for local builds;
+        # CI builds invoke scriptc directly, so stamp it here or --version
+        # reports whatever was last committed.
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sed -i -E "s/^export const CLI_VERSION = .*$/export const CLI_VERSION = \"$VERSION\";/" src/version.ts
+          grep "CLI_VERSION" src/version.ts
+
       - name: Build Linux binaries
         run: |
           VERSION="${GITHUB_REF_NAME#v}"

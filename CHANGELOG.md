@@ -2,6 +2,12 @@
 
 All notable changes to coordinate are documented here. This file is generated and maintained by [changesets](https://github.com/changesets/changesets); entries before 0.3.0 were reconstructed retroactively from the release history.
 
+## 0.4.1
+
+### Patch Changes
+
+- Fix release binaries reporting a stale `--version`: `release.yml` now stamps `src/version.ts` from the tag before invoking scriptc (local builds already did this in `scripts/build-bin.sh`). `.changeset/config.json` sets `privatePackages.version` so the private root package actually receives version bumps from `changeset version`.
+
 ## 0.4.0
 
 ### Minor Changes
