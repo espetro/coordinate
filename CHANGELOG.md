@@ -2,6 +2,12 @@
 
 All notable changes to coordinate are documented here. This file is generated and maintained by [changesets](https://github.com/changesets/changesets); entries before 0.3.0 were reconstructed retroactively from the release history.
 
+## 0.7.1
+
+### Patch Changes
+
+- 6e7b4c0: Fix the compiled daemon failing to start with `expected string at $[0], got null`. The library hands an absent optional positional over as null, and the native binary's type claim rejects it before the string cast; the daemon handler now normalizes the slot before indexing.
+
 ## 0.7.0
 
 ### Minor Changes
