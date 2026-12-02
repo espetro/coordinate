@@ -133,6 +133,8 @@ The hook can use the terminal and has 30 seconds to finish. The status line show
 
 A lease limits how many heavy tools run at once. Set the unit limit for each key under `[slots]` in `config.toml`. For example, `"tool:vitest:*" = 4` covers every project. Each grant uses `--cost` units. Jobs and interactive sessions share the same limits. The [design notes](https://github.com/espetro/coordinate/blob/main/.agents/docs/surfaces-design.md) explain how leases relate to `--slot`.
 
+Costs and slot limits are positive multiples of 0.25 (`0.5`, `1.25`, `2`), enforced at parse time. Fractions are exact in binary floating point, so repeated grant and release cycles never drift the accounting; other values are rejected with the rule text rather than rounded.
+
 ```
 coordinate lease acquire tool:vitest:myproject --cost 2 --wait 60s
 ```
@@ -155,6 +157,7 @@ By default, the owner is the process that called the CLI. Keep that shell or wra
 | `--max-runtime <duration>` | A deadline such as `90s`, `15m` or `2h` |
 | `--run-at <when>` | Earliest start: a delay such as `30s`, `15m`, `2h`, or an absolute ISO timestamp such as `2026-11-23T18:00:00Z`. The job stays `queued` until then |
 | `--wait-on <event>` | Park the job immediately until `release <event>`. Finishing a job releases only its `tool:` slot waiters, so a `--wait-on` job needs an explicit release |
+| `--lane NAME` | Claim a budget lane from `[lanes]` config. Defaults to the job kind when a lane of that name exists, so `acp` jobs take the `acp` lane without the flag |
 | `--acp <agent>` | Enqueue an ACP job for this agent instead of a command (needs `--cwd` and `--prompt`) |
 | `--prompt <text>` | Prompt text for `--acp` jobs |
 | `--registry <file>` | ACP agent registry JSON, `{"<name>": {"command": ..., "args": [...]}}`. The default path, `bench/agents.stub.json` under the daemon's working directory, is not shipped, so pass this option |
@@ -184,10 +187,23 @@ With `[observability] mode = "full"` in `config.toml`, the daemon runs the audit
 A seat is a lease on the machine's capacity (`machine:<name>`), which it shares with queued jobs:
 
 ```
-coordinate run --key machine:laptop --cost 1 --fail-fast --label "t3:<thread>" -- devin acp
+coordinate run --key machine:laptop --cost 1 --label "t3:<thread>" -- devin acp
 ```
 
-`--fail-fast` exits 4 with `{"error":"seat_unavailable"}` when the machine is full. The T3 provider wrapper, `scripts/coordinate-seat`, uses it so a session that can't get a seat fails straight away. `--label` records what the seat is for. `scripts/coordinate-seat-install` sets up the wrapper and writes a marker file in the state directory.
+A seat costs exactly 1: the seat is the unit of budget, so a machine cap of 50 means 50 concurrent sessions. The seat cost is hardcoded in the T3 provider wrapper; there is no override.
+
+When the machine is full, a seat **queues** (the `coordinate run` default is an unbounded FIFO wait), so a new provider session delays until capacity frees instead of erroring. `--fail-fast` opts back into deny semantics: exit 4 with `{"error":"seat_unavailable"}`. The T3 provider wrapper, `scripts/coordinate-seat`, queues and never passes `--fail-fast`. If coordinate itself is unreachable, the wrapper runs the provider unseated and logs `coordinate_unavailable` to stderr rather than blocking session start. `--label` records what the seat is for. `scripts/coordinate-seat-install` sets up the wrapper and writes a marker file in the state directory.
+
+### Lanes
+
+`[lanes]` in `config.toml` gives one class of work a subcap of the machine budget, so it cannot starve the others:
+
+```toml
+[lanes]
+batch = 4
+```
+
+A job claims the lane named by its `--lane` value (or its kind, when a lane of that name exists, so `acp` jobs take the `acp` lane without any flag). A lane's limit is also the cost each of its claims spends on the machine key: with `batch = 0.5`, two batch jobs share one unit and still leave room for a seat. A spent lane blocks only its own class; other lanes and unlaned jobs keep claiming. Seats always spend 1.
 
 ## Environment
 

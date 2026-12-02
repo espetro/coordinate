@@ -115,7 +115,7 @@ The record contains paths and sizes without the output. A terminal event's `data
 | `machine_cap`, `repo_cap` | number | The effective caps |
 | `running`, `queued`, `waiting`, `done`, `failed`, `dead`, `timed_out`, `total` | number | The job counts |
 | `oldest_queued_age_s` | number or null | Age of the oldest queued job |
-| `slots` | object array | `{key, cost, limit}` per held slot |
+| `slots` | object array | `{key, cost, limit}` per held slot. `cost` is a real number: a multiple of 0.25, because fractional lane costs (seats are 1; a `[lanes]` batch job can be 0.5) must sum without floating point drift. Machine records keep raw sums; only human display rounds presentation noise |
 
 ## Query semantics
 
