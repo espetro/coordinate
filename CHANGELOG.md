@@ -2,6 +2,12 @@
 
 All notable changes to coordinate are documented here. This file is generated and maintained by [changesets](https://github.com/changesets/changesets); entries before 0.3.0 were reconstructed retroactively from the release history.
 
+## 0.5.0
+
+### Minor Changes
+
+- Budget lanes and fractional lease costs, and a safer seat admission default. `[lanes]` in config.toml gives one class of work a subcap of the machine budget (a job claims the lane named by `--lane`, or its kind when a lane of that name exists, so `acp` jobs take the `acp` lane without a flag); a spent lane blocks only its own class, so batch scripts can no longer starve interactive seats. Costs and slot limits are positive multiples of 0.25 — exact in binary floating point, so `SUM(cost)` never drifts and the FIFO head-fit guarantee holds — enforced at parse time with the rule text. Seats stay cost 1 (the seat is the unit of budget). The T3 provider seat wrapper no longer passes `--fail-fast`: a full machine queues the session instead of exiting 4 with `seat_unavailable`, `--fail-fast` remains opt-in for deny semantics, and when coordinate itself is unreachable the wrapper runs the provider unseated with a `coordinate_unavailable` audit line instead of blocking session start.
+
 ## 0.4.1
 
 ### Patch Changes
