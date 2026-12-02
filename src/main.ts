@@ -1117,7 +1117,11 @@ function buildCommands(): Record<string, CommandDef> {
   cmds["daemon"] = command("runs the claim loop on this machine", {
     args: [{ name: "action", description: "restart: hand off to the current binary", optional: true }],
     handler: (o: unknown, a: unknown[]) => {
-      return cmdDaemon(a as string[]);
+      // An optional arg absent from the argv arrives as null on the native
+      // path (the type claim rejects it before the string cast would), so
+      // normalize here before the rest[] index.
+      const rest = a.map((x) => (typeof x === "string" ? x : ""));
+      return cmdDaemon(rest);
     },
   }) as unknown as CommandDef;
 
