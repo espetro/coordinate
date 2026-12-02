@@ -54,19 +54,28 @@ test("dead retry takes one id, or --all", () => {
 test("dead retry rejects extra or non-numeric arguments", () => {
   const r = rig();
   failedJobs(r, 2);
-  for (const args of [["1", "2"], ["--help"], ["abc"]]) {
+  for (const args of [["1", "2"], ["abc"]]) {
     assert.notEqual(cli(r, "dead", "retry", ...args).status, 0, args.join(" "));
   }
+  // A help request prints the sub-verb screen and exits 0; it retries nothing.
+  const help = cli(r, "dead", "retry", "--help");
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /USAGE/);
   assert.equal(JSON.parse(cli(r, "stats").stdout).failed, 2);
 });
 
 test("enqueue refuses an unknown leading option instead of queueing it", () => {
   const r = rig();
-  for (const flag of ["--help", "--nope", "-h"]) {
+  // A help request prints the verb's screen and queues nothing.
+  for (const flag of ["--help", "-h"]) {
     const out = cli(r, "enqueue", flag);
-    assert.notEqual(out.status, 0, flag);
-    assert.match(out.stderr, /unknown option/);
+    assert.equal(out.status, 0, flag + " must exit 0");
+    assert.match(out.stdout, /USAGE/, flag + " must print the verb screen");
   }
+  // An unknown option still fails and names the option.
+  const nope = cli(r, "enqueue", "--nope");
+  assert.notEqual(nope.status, 0);
+  assert.match(nope.stderr, /unknown option/);
   assert.equal(JSON.parse(cli(r, "stats").stdout).queued ?? 0, 0);
 });
 

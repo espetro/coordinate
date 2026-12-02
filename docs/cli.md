@@ -43,6 +43,14 @@ coordinate <verb> [args]
 | `forward --exec <command> [--once] [--since ID] [--kinds a,b] [--cursor FILE]` | Runs a command for each event |
 | `tui` | Opens the interactive [triage screen](#the-triage-screen). It needs a terminal |
 
+## Help and discoverability
+
+Every verb has its own help screen. `coordinate --help` lists the verbs, `coordinate <verb> --help` documents one verb, and `coordinate help <verb>` prints the same screen. A group verb (`lease`, `agent`, `cap`, `dead`, `service`) has one screen per sub-verb, so `coordinate lease acquire --help` documents the acquire call and `coordinate lease --help` lists the sub-verbs.
+
+The screens are plain text with no escape sequences when the output is piped, so an agent can read them without a terminal. Each screen has the same sections: a one-line summary, `USAGE`, `ARGUMENTS`, `OPTIONS`, `SUBCOMMANDS` for a group verb, `EXAMPLES` where they help, and a `LEARN MORE` pointer to this page.
+
+`coordinate --help` with no other argument exits 1 (the CLI is waiting for a verb), while `coordinate <verb> --help` exits 0. An unknown verb exits 1 and names the command.
+
 ## Watching dispatched jobs
 
 A job can keep running after the agent turn that enqueued it, so set up a way to hear when it finishes.

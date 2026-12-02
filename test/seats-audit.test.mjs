@@ -185,7 +185,8 @@ test("audit CLI: unknown argument fails", () => {
   const r = rig();
   const out = cli(r, "audit", "--bogus");
   assert.equal(out.status, 1);
-  assert.match(out.stderr, /unknown argument/);
+  // seam migration: @cutils/cli's wording is "unknown option"
+  assert.match(out.stderr, /unknown option/);
 });
 
 // --- run --fail-fast ---

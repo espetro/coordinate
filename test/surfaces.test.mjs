@@ -156,7 +156,10 @@ test("jobs rejects bad arguments without a stack trace", async () => {
     assert.match(badLimit.stderr, /--limit/);
     const unknown = cli(r, "jobs", "--wat");
     assert.equal(unknown.status, 1);
-    assert.match(unknown.stderr, /unknown argument/);
+    // the seam migration moved flag validation to @cutils/cli, whose wording
+    // is "unknown option"; the contract is the failure and the flag name
+    assert.match(unknown.stderr, /unknown option/);
+    assert.match(unknown.stderr, /--wat/);
   } finally {
     fs.rmSync(r.dir, { recursive: true, force: true });
   }
