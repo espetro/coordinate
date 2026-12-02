@@ -1,0 +1,22 @@
+{
+  "entry": "src/main-elf.ts",
+  "compilerVersion": "0.4.16",
+  "statementsTotal": 10493,
+  "statementsStatic": 10482,
+  "statementsDynamic": 4238,
+  "percentStatic": 99,
+  "ourDiagnostics": [
+    {
+      "code": "SC6014",
+      "file": "src/main.ts",
+      "line": 647,
+      "message": "objects of this type enumerate their keys as 'id, owner_id, kind, sender, dedupe_key, deliver_at, state, created_at, delivered_at, payload' natively, but an object spread here copies keys from a value whose key order is not known; under Node each object lists its keys in the order it created them, and the program observes the key order of this type (JSON.stringify, Object.keys, for-in, console output or a value passed to untyped code)"
+    },
+    {
+      "code": "SC6101",
+      "file": "src/daemon.ts",
+      "line": 616,
+      "message": "10 functions that likely run often use untyped values, which runs slower than typed code:"
+    }
+  ]
+}
