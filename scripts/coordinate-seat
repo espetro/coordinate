@@ -6,18 +6,27 @@
 # capacity for as long as it runs, whatever path started it: delegate_task,
 # a thread the user typed, a scheduled task, or the orchestrator itself.
 #
-# Fail fast: when no seat is free the wrapper exits 4 with a JSON error, so the
-# caller surfaces a start error instead of hanging on a spawn it cannot have.
+# Admission contract: a full machine QUEUES the session (no --fail-fast; the
+# `coordinate run` default is an unbounded FIFO wait). A session that cannot
+# start yet delays instead of erroring, which is what an interactive seat
+# wants. Callers who want deny semantics pass --fail-fast through `coordinate
+# run` themselves; this wrapper never does.
 #
-# Usage: coordinate-seat [--cost N] [--key KEY] [--label TEXT] -- <command> [args...]
+# Seat cost is hardcoded to 1: the seat is the unit of budget, so "machine cap
+# 50 = 50 sessions" stays a true sentence. There is no --cost override on
+# purpose; give a tool a fractional cost in [slots]/[lanes] config instead.
+#
+# Degraded mode: if coordinate itself is unreachable (daemon down, db
+# unreadable), the command runs UNSEATED so the provider session still starts;
+# the miss is logged to stderr for the audit trail rather than silently.
+#
+# Usage: coordinate-seat [--key KEY] [--label TEXT] -- <command> [args...]
 set -eu
 
-COST=1
 KEY=""
 LABEL=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --cost) COST="$2"; shift 2 ;;
     --key) KEY="$2"; shift 2 ;;
     --label) LABEL="$2"; shift 2 ;;
     --) shift; break ;;
@@ -39,4 +48,9 @@ if [ -z "$LABEL" ]; then
   LABEL="seat:${T3CODE_THREAD_ID:-unknown}"
 fi
 
-exec coordinate run --key "$KEY" --cost "$COST" --fail-fast --label "$LABEL" -- "$@"
+if ! coordinate health >/dev/null 2>&1; then
+  echo '{"warn":"coordinate_unavailable","action":"run_unseated","key":"'"$KEY"'","label":"'"$LABEL"'"}' >&2
+  exec "$@"
+fi
+
+exec coordinate run --key "$KEY" --cost 1 --label "$LABEL" -- "$@"
