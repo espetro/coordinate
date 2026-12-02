@@ -11,6 +11,31 @@ env:
   SCRIPTC_VERSION: "0.4.16"
 
 jobs:
+  # Defense in depth against the client-side gate in scripts/release-tag.mjs:
+  # the tag must resolve on main before anything is built. Precedent: brioso's
+  # deploy-pyinfra.yml "Require sha on the env branch" step. Failing fast here
+  # avoids paying for the 30-minute cross-compile of a tag we will not release.
+  gate:
+    name: require the tag on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: main ancestry check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)"
+          case "$status" in
+            identical|behind) echo "${GITHUB_REF_NAME} resolves on main (${status})" ;;
+            *)
+              echo "::error::${GITHUB_REF_NAME} is not on main (compare status: ${status}). Releases tag main only; merge the branch, then tag."
+              exit 1 ;;
+          esac
+
   # scriptc binaries for the TS port. One ubuntu job cross-compiles the macOS
   # targets with zig (SCRIPTC_TARGET plus the @scriptc/runtime-darwin-arm64
   # pack, per scriptc docs/platforms) so no macOS runners are needed; the
@@ -19,6 +44,7 @@ jobs:
   # spike (see .agents/docs/ts-port-spike.md, all figures (M) there).
   binaries:
     name: scriptc binaries
+    needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -187,7 +213,7 @@ jobs:
 
   release:
     name: attach to the GitHub Release
-    needs: binaries
+    needs: [gate, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -210,6 +236,9 @@ jobs:
       - name: Attach to the GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          # a hyphen in the tag (e.g. v0.6.0-beta.1) marks a prerelease so
+          # it never hijacks the installer's "latest" lookup
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist/SHA256SUMS-binaries
             dist/coordinate-*
