@@ -5,6 +5,8 @@ allowBuilds:
   koffi: true
   esbuild: true
   "@docmd/engine-rust": false
+minimumReleaseAgeExclude:
+  - "@cutils/cli@0.9.0"
 patchedDependencies:
   effect@4.1.5: patches/effect@4.1.5.patch
   "@cutils/sqlite@0.8.0": patches/@cutils+sqlite@0.8.0.patch

@@ -68,24 +68,29 @@ test("every verb answers --help with its own screen and exit 0", () => {
   }
 });
 
-test("help <verb> matches <verb> --help for the group verbs", () => {
+test("help <verb> matches <verb> --help", () => {
   const r = rig();
-  // Library-dispatched verbs render through the library's screen, group
-  // verbs through the local renderer; both paths agree for group verbs.
-  // API-SWAP (0.9): the assertion extends to every verb.
-  for (const verb of ["lease", "cap", "dead", "agent"]) {
+  for (const verb of ["lease", "cap", "dead", "agent", "enqueue", "jobs"]) {
     const a = cli(r, verb, "--help");
     const b = cli(r, "help", verb);
     assert.equal(a.stdout, b.stdout, verb + " help screens differ between --help and help");
   }
 });
 
-test("help for an unknown verb fails with a pointer to the root screen", () => {
+test("help for an unknown verb fails with the usage line", () => {
   const r = rig();
   const out = cli(r, "help", "definitely-not-a-verb");
   assert.equal(out.status, 1);
   assert.match(out.stderr, /unknown command/);
-  assert.match(out.stderr, /--help/);
+  assert.match(out.stderr, /Usage:/);
+});
+
+test("a typo of a verb gets a did-you-mean block", () => {
+  const r = rig();
+  const out = cli(r, "statu");
+  assert.equal(out.status, 1);
+  assert.match(out.stderr, /Did you mean this\?/);
+  assert.match(out.stderr, /status/);
 });
 
 test("an unknown verb exits 1 with an error naming the command", () => {
