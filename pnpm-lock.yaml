@@ -171,8 +171,8 @@ importers:
   .:
     dependencies:
       '@cutils/cli':
-        specifier: 0.8.0
-        version: 0.8.0
+        specifier: 0.8.1
+        version: 0.8.1
       '@cutils/sqlite':
         specifier: 0.8.0
         version: 0.8.0(patch_hash=11a322e94e0a294208b09d78ab5df8016a3f11e61ffb90038dc910bf8418ce38)(koffi@2.14.1)
@@ -282,8 +282,8 @@ packages:
     resolution: {integrity: sha512-tEj8X2No2A1c9NDnZECxiiJ8TP3vmFlN9tLlLeSaMqVW4tUmVG2R4qpv/eP4zymWxnymYLkLcIYVV0VcWj3RCQ==}
     engines: {node: '>= 20.12.0'}
 
-  '@cutils/cli@0.8.0':
-    resolution: {integrity: sha512-B12qBdRpU2H2AH8XQfA0uha0skKUxhl3b0CH6kz0ZlvHwT8V5Y+FwT9s/TmnV++SvQrW5Lv73TtySr3zC0SwjA==}
+  '@cutils/cli@0.8.1':
+    resolution: {integrity: sha512-GABESsBXxE2PtI1FiFNIwfOjniHaUNOZustIhffv8Jf4gb8Y6aJx9H3sANP+88s8F2vBVbrq+N78NyHp3pwbyw==}
     engines: {node: '>=22'}
 
   '@cutils/sqlite@0.8.0':
@@ -1325,7 +1325,7 @@ snapshots:
       fast-wrap-ansi: 0.2.2
       sisteransi: 2.0.0
 
-  '@cutils/cli@0.8.0': {}
+  '@cutils/cli@0.8.1': {}
 
   '@cutils/sqlite@0.8.0(patch_hash=11a322e94e0a294208b09d78ab5df8016a3f11e61ffb90038dc910bf8418ce38)(koffi@2.14.1)':
     optionalDependencies:
