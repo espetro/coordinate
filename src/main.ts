@@ -1,24 +1,25 @@
 // coordinate CLI: enqueue, status, jobs, wait-on, release, cancel, lease, run,
 // send, inbox, agent, logs, why, health, stats, cap, events, forward, dead,
 // audit, tui, doctor, daemon, service, version, help.
-// Port of src/coordinate/cli.py (cmd lane only). Argv parsing runs on
-// @cutils/cli 0.8.1 (`runAsync` + `command()`); the verbs whose argparse-style
-// error text or REMAINDER shape the 0.8.1 seam cannot express keep a
-// hand-rolled branch, marked with an API-SWAP comment (the 0.9.0 swap makes
-// them library-dispatched and deletes the local help renderer).
+// Port of src/coordinate/cli.py (cmd lane only). Argv parsing, the help
+// screens and the did-you-mean block all run on @cutils/cli 0.9.0
+// (`runAsync` + `command()`), so the CLI surface is one nested command tree
+// and no local argv parser remains.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { bool, command, runAsync, str, type CommandDef, type ProgramSpec } from "@cutils/cli";
+import { bool, command, run, runAsync, str, type CommandDef, type ProgramSpec } from "@cutils/cli";
 import { env } from "./env.ts";
 import { Database } from "@cutils/sqlite";
 import * as q from "./queue.ts";
 import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, fmtCost, type JobQuery, type SortKey } from "./readmodel.ts";
 import { renderJobsTable } from "./format-table.ts";
 import { ConfigError, defaultMaxRuntimeS, observabilityMode, parseCost, parseDurationSecs, slotLimit, validateConfig as cfgValidate } from "./config.ts";
-import { printRootHelp, printVerbHelp } from "./help.ts";
-import { VERBS } from "./cli-spec.ts";
-import { splitRemainder, type FlagSpec } from "./remainder.ts";
+import { CLI_VERSION } from "./version.ts";
+
+// The one-line summary on the root screen and the pointer to the docs.
+const ROOT_SUMMARY = "a durable job queue for agents and tools on one machine";
+const LEARN_MORE = "Full reference and guides: https://coordinated.pages.dev/docs/cli";
 
 function cfgMode(): string {
   try {
@@ -835,8 +836,10 @@ function buildCommands(): Record<string, CommandDef> {
   const cmds: Record<string, CommandDef> = {};
 
   cmds["enqueue"] = command("adds a job and prints its id", {
-    // optional: an --acp job carries no command; the handler validates.
-    args: [{ name: "command", optional: true, variadic: true, description: "the command to run, after --" }],
+    // The remainder arg captures the command verbatim: the option parsing
+    // stops at the first non-option token (or at `--`), so `enqueue ls -la`
+    // and `enqueue -- -odd-binary` both work.
+    args: [{ name: "command", optional: true, remainder: true, description: "the command to run, after --" }],
     options: {
       cwd: str({ description: "working directory for the job", metavar: "DIR" }),
       repo: str({ description: "per-repo cap key", metavar: "KEY" }),
@@ -858,10 +861,8 @@ function buildCommands(): Record<string, CommandDef> {
     },
     handler: (o: unknown, a: unknown[]) => {
       const opts = asRecord(o);
-      // The command tokens were split off before the library saw the argv.
-      // API-SWAP (0.9: ArgSpec.remainder): the library's remainder spec
-      // hands them over as the args slot and this lookup disappears.
-      const cmd = remainderCmds["enqueue"] ?? [];
+      // The remainder arg hands the command tokens over as one array slot.
+      const cmd = a.length > 0 && Array.isArray(a[0]) ? (a[0] as string[]) : [];
       cfgValidate();
       cmdEnqueue(q.connect(), opts, cmd);
     },
@@ -932,8 +933,9 @@ function buildCommands(): Record<string, CommandDef> {
   }) as unknown as CommandDef;
 
   cmds["run"] = command("runs a command under a tool lease", {
-    // optional: --shell 'cmd' replaces the command; the handler validates.
-    args: [{ name: "command", optional: true, variadic: true, description: "the command to run, after --" }],
+    // The remainder arg captures the command verbatim; --shell replaces it
+    // and the handler validates.
+    args: [{ name: "command", optional: true, remainder: true, description: "the command to run, after --" }],
     options: {
       wait: str({ description: "how long to queue for the lease before giving up", metavar: "DUR" }),
       key: str({ description: "force the lease key instead of classifying the command", metavar: "KEY" }),
@@ -943,10 +945,8 @@ function buildCommands(): Record<string, CommandDef> {
       shell: str({ description: "run ONE string via sh -c", metavar: "CMD" }),
     },
     handler: (o: unknown, a: unknown[]) => {
-      // The command tokens were split off before the library saw the argv.
-      // API-SWAP (0.9: ArgSpec.remainder): the library's remainder spec
-      // hands them over as the args slot and this lookup disappears.
-      const cmd = remainderCmds["run"] ?? [];
+      // The remainder arg hands the command tokens over as one array slot.
+      const cmd = a.length > 0 && Array.isArray(a[0]) ? (a[0] as string[]) : [];
       return cmdRun(q.connect(), asRecord(o), cmd);
     },
   }) as unknown as CommandDef;
@@ -1112,6 +1112,22 @@ function buildCommands(): Record<string, CommandDef> {
     },
   }) as unknown as CommandDef;
 
+  // The daemon runs the claim loop, so it cannot have a handler on this
+  // process; `restart` is a real sub-verb and the bare verb runs the loop.
+  cmds["daemon"] = command("runs the claim loop on this machine", {
+    args: [{ name: "action", description: "restart: hand off to the current binary", optional: true }],
+    handler: (o: unknown, a: unknown[]) => {
+      return cmdDaemon(a as string[]);
+    },
+  }) as unknown as CommandDef;
+
+  // The group verbs (lease, agent, cap, dead, service) are nested command
+  // trees, so the library renders their per-sub-verb screens.
+  const groups = buildGroupCommands();
+  for (const name of Object.keys(groups)) {
+    cmds[name] = groups[name];
+  }
+
   return cmds;
 }
 
@@ -1202,269 +1218,218 @@ async function cmdLeaseAcquire(db: Database, o: Record<string, unknown>, args: s
 }
 
 // --- group verbs ----------------------------------------------------------
-// The group verbs (lease, agent, cap, dead, service, daemon) keep their own
-// sub-verb dispatch: @cutils/cli 0.8.1 has no per-node custom error text,
-// and these verbs' historical messages are per-sub-verb strings that tests
-// assert on. They are reached through the same argv seam as the library
-// commands, so `coordinate lease acquire ...` still works exactly as before.
-// API-SWAP: 0.9.0 turns these into real nested `commands:` trees; the
-// messages below move into per-node schemas.
+// The group verbs (lease, agent, cap, dead, service) are nested command trees
+// in the library: each sub-verb is a node with its own args, options and
+// handler, so the library renders the per-sub-verb help screens and parses
+// the flags. The handler bodies keep the historical behavior and exit codes.
 
-async function cmdLease(db: Database, rest: string[]): Promise<void> {
-  const sub = rest[0];
-  if (sub === "acquire") {
-    let key: string | null = null;
-    let cost = 1;
-    let waitDur: string | null = null;
-    let owner: string | null = null;
-    for (let i = 1; i < rest.length; i++) {
-      const t = rest[i];
-      if (t === "--cost") {
-        cost = parseCostFlag(rest[++i]);
-      } else if (t === "--wait") {
-        waitDur = rest[++i];
-      } else if (t === "--owner") {
-        owner = rest[++i];
-      } else if (t.startsWith("--cost=")) {
-        cost = parseCostFlag(t.slice(7));
-      } else if (t.startsWith("--wait=")) {
-        waitDur = t.slice(7);
-      } else if (t.startsWith("--owner=")) {
-        owner = t.slice(8);
-      } else if (!t.startsWith("--") && key === null) {
-        key = t;
-      } else {
-        fail("lease acquire: unknown argument " + t);
-      }
-    }
-    if (key === null) {
-      fail("lease acquire: give a lease key, e.g. coordinate lease acquire tool:vitest --cost 2 --wait 60s");
-    }
-    if (cost <= 0) {
-      fail("lease acquire --cost: must be a positive multiple of 0.25");
-    }
-    const limit = slotLimit(key);
-    if (cost > limit) {
-      process.stderr.write(
-        JSON.stringify({ error: "ungrantable", key, cost, limit, detail: "cost exceeds the key limit; raise it in [slots] config" }) + "\n",
-      );
-      process.exit(4);
-    }
-    if (owner === null) {
-      owner = "pid:" + process.ppid;
-    }
-    const kind = owner.startsWith("pid:") ? "process" : owner.startsWith("job:") ? "job" : "agent";
-    q.registerEntity(db, owner, kind, null);
-    const immediate = q.acquireLease(db, key, owner, cost);
-    if (immediate !== null) {
-      const lease = q.qOne(db, "SELECT * FROM leases WHERE grant_id=?", [immediate]) as q.Lease;
-      process.stdout.write(JSON.stringify({ ...lease, wait_id: null }) + "\n");
-      return;
-    }
-    let deadlineAt: number | null = null;
-    if (waitDur !== null) {
-      const secs = parseDurationSecs(waitDur);
-      if (secs === null || secs <= 0) {
-        fail("lease acquire --wait: bad duration " + JSON.stringify(waitDur) + " (use e.g. 30s, 15m)");
-      }
-      deadlineAt = Date.now() / 1000 + secs;
-    }
-    const waitId = q.enqueueWait(db, key, owner, cost, deadlineAt);
-    // Poll loop: every iteration runs the shared maintenance (expire TTLs,
-    // reap dead owners, drain the FIFO), so any active waiter is its own
-    // granter and no daemon is required for fairness.
-    for (;;) {
-      await new Promise((res) => setTimeout(res, 150));
-      {
-        using _tx = q.writeTx(db);
-        q.maintainLeases(db, [key]);
-      }
-      const w = q.getWait(db, waitId);
-      if (w === null) {
-        process.exit(4);
-      }
-      if (w.state === "granted" && w.grant_id !== null) {
-        const lease = q.qOne(db, "SELECT * FROM leases WHERE grant_id=?", [w.grant_id]) as q.Lease | null;
-        if (lease !== null) {
-          process.stdout.write(JSON.stringify({ ...lease, wait_id: waitId }) + "\n");
-          process.exit(0);
-        }
-      }
-      if (w.state === "expired") {
-        process.stderr.write(JSON.stringify({ error: "timeout", key, wait_id: waitId }) + "\n");
-        process.exit(3);
-      }
-      if (w.state === "cancelled") {
-        process.stderr.write(JSON.stringify({ error: "cancelled", key, wait_id: waitId }) + "\n");
-        process.exit(4);
-      }
-    }
-  } else if (sub === "release") {
-    if (rest.length !== 2) {
-      fail("lease release: give one grant id");
-    }
-    if (!q.releaseLease(db, rest[1])) {
-      fail("lease release: no such grant " + rest[1]);
-    }
-  } else if (sub === "cancel") {
-    if (rest.length !== 2) {
-      fail("lease cancel: give one wait id");
-    }
-    if (!q.cancelWait(db, Number(rest[1]))) {
-      fail("lease cancel: no queued wait " + rest[1]);
-    }
-  } else if (sub === "refresh") {
-    if (rest.length !== 2) {
-      fail("lease refresh: give one grant id");
-    }
-    if (!q.refreshLease(db, rest[1])) {
-      fail("lease refresh: no such grant " + rest[1]);
-    }
-  } else if (sub === "list" || sub === "waits") {
-    const rows = sub === "list" ? q.listLeases(db) : q.listWaits(db);
-    for (const r of rows) {
-      process.stdout.write(JSON.stringify(r) + "\n");
-    }
-  } else {
-    fail("lease: action must be acquire, release, cancel, refresh, list or waits");
-  }
-}
+function buildGroupCommands(): Record<string, CommandDef> {
+  const cmds: Record<string, CommandDef> = {};
 
-function cmdAgent(db: Database, rest: string[]): void {
-  // coordinate agent register <name> [--ttl S] / heartbeat / list / unregister
-  const sub = rest[0];
-  if (sub === "register") {
-    if (rest.length < 2) {
-      fail("agent register: give a name");
-    }
-    const name = rest[1].startsWith("agent:") ? rest[1] : "agent:" + rest[1];
-    let ttl: number | null = 60;
-    for (let i = 2; i < rest.length; i++) {
-      if (rest[i] === "--ttl") {
-        ttl = Number(rest[++i]);
-      } else {
-        fail("agent register: unknown argument " + rest[i]);
-      }
-    }
-    q.registerEntity(db, name, "agent", ttl);
-    process.stdout.write(name + "\n");
-  } else if (sub === "heartbeat") {
-    if (rest.length < 2) {
-      fail("agent heartbeat: give a name");
-    }
-    const name = rest[1].startsWith("agent:") ? rest[1] : "agent:" + rest[1];
-    if (!q.heartbeatEntity(db, name, 60)) {
-      fail("agent heartbeat: no such agent " + name);
-    }
-  } else if (sub === "list") {
-    const rows = q.qAll(db, "SELECT * FROM entities ORDER BY kind, id", []) as q.Entity[];
-    for (const r of rows) {
-      process.stdout.write(JSON.stringify(r) + "\n");
-    }
-  } else if (sub === "unregister") {
-    if (rest.length < 2) {
-      fail("agent unregister: give a name");
-    }
-    const name = rest[1].startsWith("agent:") ? rest[1] : "agent:" + rest[1];
-    q.qRun(db, "DELETE FROM entities WHERE id=?", [name]);
-  } else {
-    fail("agent: action must be register, heartbeat, list or unregister");
-  }
-}
+  cmds["lease"] = command("weighted semaphore leases with FIFO waits (no daemon needed)", {
+    commands: {
+      acquire: command("acquire units of a key, or queue for them", {
+        args: [{ name: "key", description: "lease key, e.g. tool:vitest" }],
+        options: {
+          cost: str({ description: "units to acquire (default 1)", metavar: "N" }),
+          wait: str({ description: "max time to wait; exit 3 on timeout", metavar: "DUR" }),
+          owner: str({ description: "owner id (default pid:<ppid>)", metavar: "ID" }),
+        },
+        handler: (o: unknown, a: unknown[]) => {
+          return cmdLeaseAcquire(q.connect(), asRecord(o), a as string[]);
+        },
+      }) as unknown as CommandDef,
+      release: command("release a grant early", {
+        args: [{ name: "grant-id", description: "grant id" }],
+        handler: (o: unknown, a: unknown[]) => {
+          const args = a as string[];
+          if (!q.releaseLease(q.connect(), args[0])) {
+            fail("lease release: no such grant " + args[0]);
+          }
+        },
+      }) as unknown as CommandDef,
+      refresh: command("extend a grant's TTL", {
+        args: [{ name: "grant-id", description: "grant id" }],
+        handler: (o: unknown, a: unknown[]) => {
+          const args = a as string[];
+          if (!q.refreshLease(q.connect(), args[0])) {
+            fail("lease refresh: no such grant " + args[0]);
+          }
+        },
+      }) as unknown as CommandDef,
+      cancel: command("cancel a queued wait", {
+        args: [{ name: "wait-id", description: "wait id" }],
+        handler: (o: unknown, a: unknown[]) => {
+          const args = a as string[];
+          if (!q.cancelWait(q.connect(), Number(args[0]))) {
+            fail("lease cancel: no queued wait " + args[0]);
+          }
+        },
+      }) as unknown as CommandDef,
+      list: command("print live leases as NDJSON", {
+        handler: () => {
+          for (const r of q.listLeases(q.connect())) {
+            process.stdout.write(JSON.stringify(r) + "\n");
+          }
+        },
+      }) as unknown as CommandDef,
+      waits: command("print queued waits as NDJSON", {
+        handler: () => {
+          for (const r of q.listWaits(q.connect())) {
+            process.stdout.write(JSON.stringify(r) + "\n");
+          }
+        },
+      }) as unknown as CommandDef,
+    },
+  }) as unknown as CommandDef;
 
-function cmdCap(db: Database, rest: string[]): void {
-  // Runtime cap control. The values live in the queue DB, so the daemon
-  // picks them up on its next claim: raising the cap frees queued jobs
-  // immediately, lowering it never interrupts the jobs already running.
-  const action = rest[0] === undefined ? "show" : rest[0];
-  if (action === "show") {
-    if (rest.length > 1) {
-      fail("cap show: takes no arguments");
-    }
-    process.stdout.write(JSON.stringify(capSnapshot(db)) + "\n");
-  } else if (action === "set") {
-    let machineCapValue: number | null = null;
-    let repoCapValue: number | null = null;
-    let force = false;
-    for (let i = 1; i < rest.length; i++) {
-      const t = rest[i];
-      if (t === "--repo-cap") {
-        repoCapValue = parseIntArg(rest[++i], "--repo-cap");
-      } else if (t === "--machine-cap") {
-        machineCapValue = parseIntArg(rest[++i], "--machine-cap");
-      } else if (t === "--force") {
-        force = true;
-      } else {
-        fail("cap set: unknown argument " + t);
-      }
-    }
-    if (machineCapValue === null && repoCapValue === null) {
-      fail("cap set: give --machine-cap N and/or --repo-cap N");
-    }
-    for (const [flag, v] of [
-      ["--machine-cap", machineCapValue],
-      ["--repo-cap", repoCapValue],
-    ] as [string, number | null][]) {
-      if (v !== null && v <= 0) {
-        fail("cap set " + flag + ": must be a positive integer");
-      }
-    }
-    const running = (q.qAll(db, "SELECT COUNT(*) AS c FROM jobs WHERE status='running'", []) as { c: number }[])[0].c;
-    if (machineCapValue !== null && machineCapValue < running && !force) {
-      fail(
-        "cap set --machine-cap " +
-          machineCapValue +
-          ": " +
-          running +
-          " job(s) are running; lowering below that waits for them to drain. Pass --force to accept the overshoot.",
-      );
-    }
-    if (machineCapValue !== null) {
-      q.setCap(db, "machine", machineCapValue);
-    }
-    if (repoCapValue !== null) {
-      q.setCap(db, "repo", repoCapValue);
-    }
-    process.stdout.write(JSON.stringify(capSnapshot(db)) + "\n");
-  } else {
-    fail("cap: action must be show or set");
-  }
-}
+  cmds["agent"] = command("resident agent registry", {
+    commands: {
+      register: command("register an agent", {
+        args: [{ name: "name", description: "agent name" }],
+        options: { ttl: str({ description: "seconds before the registration lapses (default 60)", metavar: "S" }) },
+        handler: (o: unknown, a: unknown[]) => {
+          const args = a as string[];
+          const name = args[0].startsWith("agent:") ? args[0] : "agent:" + args[0];
+          const ttl = optNum(asRecord(o), "ttl") ?? 60;
+          q.registerEntity(q.connect(), name, "agent", ttl);
+          process.stdout.write(name + "\n");
+        },
+      }) as unknown as CommandDef,
+      heartbeat: command("refresh an agent's registration", {
+        args: [{ name: "name", description: "agent name" }],
+        handler: (o: unknown, a: unknown[]) => {
+          const args = a as string[];
+          const name = args[0].startsWith("agent:") ? args[0] : "agent:" + args[0];
+          if (!q.heartbeatEntity(q.connect(), name, 60)) {
+            fail("agent heartbeat: no such agent " + name);
+          }
+        },
+      }) as unknown as CommandDef,
+      list: command("print registered entities as NDJSON", {
+        handler: () => {
+          const rows = q.qAll(q.connect(), "SELECT * FROM entities ORDER BY kind, id", []) as q.Entity[];
+          for (const r of rows) {
+            process.stdout.write(JSON.stringify(r) + "\n");
+          }
+        },
+      }) as unknown as CommandDef,
+      unregister: command("remove an agent", {
+        args: [{ name: "name", description: "agent name" }],
+        handler: (o: unknown, a: unknown[]) => {
+          const args = a as string[];
+          const name = args[0].startsWith("agent:") ? args[0] : "agent:" + args[0];
+          q.qRun(q.connect(), "DELETE FROM entities WHERE id=?", [name]);
+        },
+      }) as unknown as CommandDef,
+    },
+  }) as unknown as CommandDef;
 
-function cmdDead(db: Database, rest: string[]): void {
-  const action = rest[0];
-  if (action !== "retry") {
-    fail("dead: action must be retry");
-  }
-  // A bulk retry revives every failed job, cancelled ones included, so it has
-  // to be asked for by name: a bare `dead retry` refuses.
-  if (rest.length !== 2) {
-    fail("dead retry: give one job id, or --all to requeue every failed and dead job");
-  }
-  const ids = q.retryDead(db, rest[1] === "--all" ? null : parseIntArg(rest[1], "dead retry"));
-  if (ids.length > 0) {
-    process.stdout.write(ids.join("\n") + "\n");
-  }
-}
+  cmds["cap"] = command("runtime cap control", {
+    commands: {
+      show: command("print caps, running count and machine as JSON", {
+        handler: () => {
+          process.stdout.write(JSON.stringify(capSnapshot(q.connect())) + "\n");
+        },
+      }) as unknown as CommandDef,
+      set: command("write the machine or repo cap", {
+        options: {
+          "machine-cap": str({ description: "max running jobs on this machine", metavar: "N" }),
+          "repo-cap": str({ description: "max running jobs per repo key", metavar: "N" }),
+          force: bool({ description: "accept lowering below the running count" }),
+        },
+        handler: (o: unknown) => {
+          const opts = asRecord(o);
+          const machineCap = optInt(opts, "machineCap", (raw) => "cap set --machine-cap: invalid int value: " + JSON.stringify(raw));
+          const repoCap = optInt(opts, "repoCap", (raw) => "cap set --repo-cap: invalid int value: " + JSON.stringify(raw));
+          if (machineCap === null && repoCap === null) {
+            fail("cap set: give --machine-cap N and/or --repo-cap N");
+          }
+          const db = q.connect();
+          for (const [flag, v] of [
+            ["--machine-cap", machineCap],
+            ["--repo-cap", repoCap],
+          ] as [string, number | null][]) {
+            if (v !== null && v <= 0) {
+              fail("cap set " + flag + ": must be a positive integer");
+            }
+          }
+          const running = (q.qAll(db, "SELECT COUNT(*) AS c FROM jobs WHERE status='running'", []) as { c: number }[])[0].c;
+          if (machineCap !== null && machineCap < running && opts["force"] !== true) {
+            fail(
+              "cap set --machine-cap " +
+                machineCap +
+                ": " +
+                running +
+                " job(s) are running; lowering below that waits for them to drain. Pass --force to accept the overshoot.",
+            );
+          }
+          if (machineCap !== null) {
+            q.setCap(db, "machine", machineCap);
+          }
+          if (repoCap !== null) {
+            q.setCap(db, "repo", repoCap);
+          }
+          process.stdout.write(JSON.stringify(capSnapshot(db)) + "\n");
+        },
+      }) as unknown as CommandDef,
+    },
+  }) as unknown as CommandDef;
 
-async function cmdService(rest: string[]): Promise<void> {
-  const svc = await import("./service.ts");
-  const action = rest[0];
-  if (action === "install") {
-    svc.cmdInstall(rest.slice(1));
-  } else if (action === "uninstall") {
-    if (rest.length > 1) {
-      fail("service uninstall: takes no arguments");
-    }
-    svc.cmdUninstall();
-  } else if (action === "status") {
-    if (rest.length > 1) {
-      fail("service status: takes no arguments");
-    }
-    svc.cmdStatus();
-  } else {
-    fail("service: action must be install, uninstall or status");
-  }
+  cmds["dead"] = command("requeues failed and dead jobs", {
+    commands: {
+      retry: command("requeue one job, or all of them with --all", {
+        args: [{ name: "id", description: "job id", optional: true }],
+        options: { all: bool({ description: "requeue every failed and dead job, cancelled included" }) },
+        handler: (o: unknown, a: unknown[]) => {
+          const opts = asRecord(o);
+          const args = a as (string | null)[];
+          const db = q.connect();
+          // A bulk retry revives every failed job, cancelled ones included, so
+          // it has to be asked for by name: a bare `dead retry` refuses.
+          if (opts["all"] === true) {
+            const ids = q.retryDead(db, null);
+            if (ids.length > 0) {
+              process.stdout.write(ids.join("\n") + "\n");
+            }
+            return;
+          }
+          const idText = args[0] ?? null;
+          if (idText === null) {
+            fail("dead retry: give one job id, or --all to requeue every failed and dead job");
+          }
+          const ids = q.retryDead(db, parseIntArg(idText, "dead retry"));
+          if (ids.length > 0) {
+            process.stdout.write(ids.join("\n") + "\n");
+          }
+        },
+      }) as unknown as CommandDef,
+    },
+  }) as unknown as CommandDef;
+
+  cmds["service"] = command("installs or inspects the daemon as a user service", {
+    commands: {
+      install: command("install the user service unit", {
+        options: { force: bool({ description: "overwrite a differing unit" }) },
+        handler: (o: unknown) => {
+          const svc = import("./service.ts");
+          return svc.then((s) => s.cmdInstall(asRecord(o)["force"] === true ? ["--force"] : []));
+        },
+      }) as unknown as CommandDef,
+      uninstall: command("stop and remove the unit", {
+        handler: () => {
+          return import("./service.ts").then((s) => s.cmdUninstall());
+        },
+      }) as unknown as CommandDef,
+      status: command("report installed, enabled and running state", {
+        handler: () => {
+          return import("./service.ts").then((s) => s.cmdStatus());
+        },
+      }) as unknown as CommandDef,
+    },
+  }) as unknown as CommandDef;
+
+  return cmds;
 }
 
 async function cmdDaemon(rest: string[]): Promise<void> {
@@ -1486,139 +1451,50 @@ async function cmdDaemon(rest: string[]): Promise<void> {
 
 // ---------------------------------------------------------------- entrypoint
 
-// The verbs the library dispatches. The group verbs (lease, agent, cap,
-// dead, service, daemon) are handled before the library sees the argv, so
-// their per-sub-verb error text stays byte-identical.
-const GROUP_VERBS: string[] = ["lease", "agent", "cap", "dead", "service", "daemon"];
-
-// The verbs whose command tokens follow the flags (argparse REMAINDER).
-// The flags listed here are the ones the verb accepts before the command
-// starts; anything else ends the flag section.
-const REMAINDER_VERBS: Record<string, FlagSpec> = {
-  enqueue: {
-    names: ["--cwd", "--repo", "--priority", "--max-attempts", "--max-runtime", "--run-at", "--wait-on", "--shell", "--slot", "--acp", "--prompt", "--registry", "--lane"],
-    valued: ["--cwd", "--repo", "--priority", "--max-attempts", "--max-runtime", "--run-at", "--wait-on", "--slot", "--acp", "--prompt", "--registry", "--lane"],
-  },
-  run: {
-    names: ["--wait", "--key", "--cost", "--fail-fast", "--label", "--shell"],
-    valued: ["--wait", "--key", "--cost", "--label", "--shell"],
-    // --shell takes one string and then the command is done.
-    stopAfter: ["--shell"],
-    // `run pytest -x` passes -x to the tool, not to coordinate.
-    singleDashIsCommand: true,
-  },
-};
-
-// The command tokens the remainder split captured, per verb. The handlers
-// read them from here instead of from the positional args.
-const remainderCmds: Record<string, string[]> = {};
-
 async function main(): Promise<void> {
-  let argv = process.argv.slice(2);
-  let rest = argv.slice(1);
+  const argv = process.argv.slice(2);
 
-  // Help and version come first: they must work without a queue file and
-  // without opening the DB.
+  // Version comes first: it must work without a queue file.
   if (argv.length === 0) {
-    printRootHelp();
+    // The library's root screen; exit 1 because the CLI is waiting for a verb.
+    runHelpOnly();
     process.exit(1);
   }
   if (argv[0] === "--version" || argv[0] === "-V" || argv[0] === "version") {
-    const { CLI_VERSION } = await import("./version.ts");
     process.stdout.write("coordinate " + CLI_VERSION + "\n");
-    return;
-  }
-  if (argv[0] === "-h" || argv[0] === "--help") {
-    printRootHelp();
-    return;
-  }
-  if (argv[0] === "help") {
-    if (argv.length === 1) {
-      printRootHelp();
-      return;
-    }
-    const path = argv.slice(1).join(" ");
-    if (!printVerbHelp(path)) {
-      process.stderr.write("unknown command: " + path + " (run coordinate --help)\n");
-      process.exit(1);
-    }
-    return;
-  }
-
-  const verb = argv[0];
-
-  // A verb's own help request. The library would print its own screen for
-  // the library-dispatched verbs, so the request is intercepted here and
-  // every verb gets the same local screen.
-  // API-SWAP (0.9): the library's sectioned renderer replaces the local one
-  // and this branch disappears.
-  if (rest.indexOf("--help") >= 0 || rest.indexOf("-h") >= 0) {
-    if (!printVerbHelp(verb)) {
-      printRootHelp();
-    }
-    return;
-  }
-
-  // A group verb's help request: `lease --help` lists the sub-verbs and
-  // `lease acquire --help` documents one sub-verb.
-  if (GROUP_VERBS.indexOf(verb) >= 0 && (rest.indexOf("--help") >= 0 || rest.indexOf("-h") >= 0)) {
-    const path = rest[0] !== undefined && !rest[0].startsWith("-") ? verb + " " + rest[0] : verb;
-    if (!printVerbHelp(path)) {
-      printVerbHelp(verb);
-    }
-    return;
-  }
-
-  // The REMAINDER verbs: the command tokens are split off before the
-  // library sees the argv, so a dash-leading command (`enqueue -- -odd`)
-  // and a command without `--` (`enqueue ls -la`) both work.
-  // API-SWAP (0.9: ArgSpec.remainder): the library's remainder spec does
-  // this split itself and this branch disappears.
-  if (verb === "enqueue" || verb === "run") {
-    const spec = REMAINDER_VERBS[verb];
-    // A help request on a remainder verb prints the verb's own screen; the
-    // split would otherwise call --help an unknown option.
-    if (rest.indexOf("--help") >= 0 || rest.indexOf("-h") >= 0) {
-      if (!printVerbHelp(verb)) {
-        printRootHelp();
-      }
-      return;
-    }
-    const split = splitRemainder(rest, spec);
-    if (!split.ok) {
-      fail(verb + ": unknown option " + split.badOption + " (put -- before a command that starts with a dash)");
-    }
-    remainderCmds[verb] = split.cmd;
-    rest = split.flags;
-    argv = [verb].concat(split.flags);
-  }
-
-  if (GROUP_VERBS.indexOf(verb) >= 0) {
-    const db = q.connect();
-    if (verb === "lease") {
-      await cmdLease(db, rest);
-    } else if (verb === "agent") {
-      cmdAgent(db, rest);
-    } else if (verb === "cap") {
-      cmdCap(db, rest);
-    } else if (verb === "dead") {
-      cmdDead(db, rest);
-    } else if (verb === "service") {
-      await cmdService(rest);
-    } else {
-      await cmdDaemon(rest);
-    }
     return;
   }
 
   // Everything else goes through the library's seam: it picks the command
-  // node, parses the flags and dispatches to the handler.
+  // node, parses the flags, renders the help screens (`--help`, `help <verb>`,
+  // group-verb sub-screens), prints the did-you-mean block on an unknown verb
+  // and dispatches to the handler.
   const prog: ProgramSpec<Record<string, never>, readonly never[]> = {
     name: "coordinate",
+    version: CLI_VERSION,
+    description: ROOT_SUMMARY,
+    help: { width: 90 },
+    learnMore: LEARN_MORE,
     commands: buildCommands(),
   };
   const code = await runAsync(prog as unknown as ProgramSpec<Record<string, never>, readonly never[]>, argv);
   process.exit(code);
+}
+
+// The library's root help screen, printed without a DB connection.
+function runHelpOnly(): void {
+  const prog: ProgramSpec<Record<string, never>, readonly never[]> = {
+    name: "coordinate",
+    version: CLI_VERSION,
+    description: ROOT_SUMMARY,
+    help: { width: 90 },
+    learnMore: LEARN_MORE,
+    commands: buildCommands(),
+  };
+  // The library prints the screen and returns 0; the CLI with no arguments
+  // is waiting for a verb, so the exit stays 1.
+  run(prog as unknown as ProgramSpec<Record<string, never>, readonly never[]>, []);
+  process.exit(1);
 }
 
 main().catch((e) => {
