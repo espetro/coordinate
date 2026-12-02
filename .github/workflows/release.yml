@@ -94,8 +94,8 @@ jobs:
       - name: Smoke test Linux binaries
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          "./coordinate-${VERSION}-linux-x64-gnu" --help
-          "./coordinate-${VERSION}-linux-x64-musl" --help
+          bash scripts/native-smoke.sh "./coordinate-${VERSION}-linux-x64-gnu"
+          bash scripts/native-smoke.sh "./coordinate-${VERSION}-linux-x64-musl"
 
       - name: Build darwin-arm64 (cross-compiled, not runnable here)
         run: |
@@ -167,6 +167,44 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The darwin binaries cross-compile on Linux, which proves the link but not
+  # the runtime: a Mach-O that crashes on launch still passes a file-type
+  # check. This job builds the darwin-arm64 binary natively on a macOS runner
+  # and runs the same verb battery as the Linux smoke, so a native-only
+  # regression (the 0.7.0 daemon null-arg failure) cannot ship.
+  darwin-smoke:
+    name: darwin-arm64 native smoke
+    needs: gate
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: corepack enable && corepack prepare pnpm@12.16.1 --activate
+      - name: Install scriptc 0.4.16
+        run: npm install -g scriptc@0.4.16
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build the SQLite static archive for the ELF link
+        run: |
+          cd node_modules/@cutils/sqlite
+          mkdir -p build
+          cc -O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_FTS5 -c vendor/shim/sqlite_shim.c -o build/sqlite_shim.o
+          cc -O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_FTS5 -c vendor/sqlite-amalgamation/sqlite3.c -o build/sqlite3.o
+          ar rcs build/libsqlite3-shim.a build/sqlite_shim.o build/sqlite3.o
+          ranlib build/libsqlite3-shim.a
+      - name: Build the darwin-arm64 ELF natively
+        run: |
+          scriptc build src/main-elf.ts \
+            --npm-static effect,@cutils/sqlite,@cutils/cli \
+            --ffi node_modules/@cutils/sqlite/ffi.json \
+            -o coordinate-smoke
+      - name: Run the verb battery against the binary
+        run: bash scripts/native-smoke.sh ./coordinate-smoke
+
   # The windows spike verdict is conditional go: the exe builds via zig on
   # Linux but nothing ran it. This job is the smoke pass (enqueue, status,
   # daemon claim loop) on a real Windows runner. Windows is best-effort for
@@ -211,9 +249,11 @@ jobs:
           "$EXE" events | grep -q '"done"'
           [ "$STATE" = done ]
 
+  # The darwin smoke gates the release: a Mach-O that passes a file-type
+  # check but dies on launch must not ship.
   release:
     name: attach to the GitHub Release
-    needs: [gate, binaries]
+    needs: [gate, binaries, darwin-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

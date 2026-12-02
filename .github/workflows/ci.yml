@@ -59,3 +59,55 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Typecheck
         run: pnpm typecheck
+
+  # The Node test suite never runs the compiled binary, but the native ELF is
+  # what ships: scriptc type claims reject values Node accepts (the 0.7.0
+  # daemon died on an absent optional positional that arrives as null). This
+  # job builds the linux-x64 ELF and runs it through the verb paths the Node
+  # tests cannot reach. scripts/native-smoke.sh is the battery; it caught the
+  # 0.7.0 regression when replayed against that binary.
+  native-smoke:
+    name: native ELF smoke (linux-x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: corepack enable && corepack prepare pnpm@12.16.1 --activate
+      - name: Install scriptc 0.4.16
+        run: npm install -g scriptc@0.4.16
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build the linux-x64 ELF
+        run: |
+          scriptc build src/main-elf.ts \
+            --npm-static effect,@cutils/sqlite,@cutils/cli \
+            --ffi node_modules/@cutils/sqlite/ffi.json \
+            -o coordinate-smoke
+      - name: Run the verb battery against the binary
+        run: bash scripts/native-smoke.sh ./coordinate-smoke
+
+  # Ratchet the scriptc static tier: fail when the compiled program loses
+  # static coverage or gains new lowering diagnostics in our own code. The
+  # baseline is scripts/scriptc-coverage-baseline.json; refresh it with
+  # scripts/scriptc-gate.mjs --update when the change is deliberate.
+  scriptc-coverage:
+    name: scriptc coverage ratchet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install pnpm
+        run: corepack enable && corepack prepare pnpm@12.16.1 --activate
+      - name: Install scriptc 0.4.16
+        run: npm install -g scriptc@0.4.16
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Run the coverage gate
+        run: node scripts/scriptc-gate.mjs
