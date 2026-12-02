@@ -109,7 +109,10 @@ export const SCHEMA = [
   key TEXT NOT NULL,
   lease_expires_at REAL NOT NULL,
   job_id INTEGER NOT NULL REFERENCES jobs(id),
-  cost INTEGER NOT NULL DEFAULT 1
+  -- INTEGER-typed DDL on existing databases is left alone: SQLite affinity
+  -- stores fractional costs (multiples of 0.25) as REAL correctly, and a
+  -- migration would rebuild the table for nothing. New databases declare REAL.
+  cost REAL NOT NULL DEFAULT 1
 )`,
   `CREATE INDEX IF NOT EXISTS idx_slots_key ON concurrency_slots(key)`,
   `CREATE INDEX IF NOT EXISTS idx_slots_job ON concurrency_slots(job_id)`,
@@ -172,7 +175,9 @@ export const SCHEMA = [
   grant_id TEXT PRIMARY KEY,
   key TEXT NOT NULL,
   owner_id TEXT NOT NULL,
-  cost INTEGER NOT NULL DEFAULT 1,
+  -- Cost is a multiple of 0.25 (exactly representable, so SUM never drifts).
+  -- INTEGER affinity on pre-existing DBs keeps REAL values fine; see connect().
+  cost REAL NOT NULL DEFAULT 1,
   acquired_at REAL NOT NULL,
   lease_expires_at REAL NOT NULL
 )`,
@@ -182,7 +187,8 @@ export const SCHEMA = [
   id INTEGER PRIMARY KEY,
   key TEXT NOT NULL,
   owner_id TEXT NOT NULL,
-  cost INTEGER NOT NULL DEFAULT 1,
+  -- Cost is a multiple of 0.25 (exactly representable, so SUM never drifts).
+  cost REAL NOT NULL DEFAULT 1,
   enqueued_at REAL NOT NULL,
   deadline_at REAL,
   state TEXT NOT NULL DEFAULT 'queued'
@@ -616,6 +622,15 @@ export function recordedMachine(db: Database): string | null {
   return row === null ? null : row.value;
 }
 
+export interface Payload {
+  cmd: string | string[];
+  cwd: string | null;
+  repo?: string | null;
+  slots?: string[] | null;
+  session?: string | null;
+  lane?: string | null;
+}
+
 export function slotKeys(payload: Payload): string[] {
   const keys: string[] = ["machine:" + MACHINE];
   const repo = payload.repo !== null && payload.repo !== undefined ? payload.repo : payload.cwd;
@@ -630,12 +645,31 @@ export function slotKeys(payload: Payload): string[] {
   return keys;
 }
 
-export interface Payload {
-  cmd: string | string[];
-  cwd: string | null;
-  repo?: string | null;
-  slots?: string[] | null;
-  session?: string | null;
+// The lane a job claims: the payload's explicit lane, else the job kind when a
+// lane of that name exists ("acp" jobs take the acp lane), else no lane and the
+// job spends the plain machine budget. Config-enforced, not caller-enforced
+// (D1): a job cannot opt out of its lane by forgetting a flag.
+export function jobLane(kind: string, payload: Payload): string | null {
+  if (payload.lane !== null && payload.lane !== undefined) {
+    return payload.lane;
+  }
+  const lanes = cfg.lanesConfig();
+  if (lanes[kind] !== undefined) {
+    return kind;
+  }
+  return null;
+}
+
+// Cost a claim spends on the machine key. Seats (the `run` path) anchor the
+// unit at 1. Jobs claim their lane's configured cost (default 1); fractional
+// lane costs (multiples of 0.25) let cheap deterministic work pack around
+// resident seats without drifting the SUM(cost) arithmetic.
+export function machineClaimCost(kind: string, payload: Payload): number {
+  const lane = jobLane(kind, payload);
+  if (lane === null) {
+    return 1;
+  }
+  return cfg.lanesConfig()[lane] ?? 1;
 }
 
 interface Parsed {
@@ -644,8 +678,11 @@ interface Parsed {
   payload: Payload;
 }
 
-export function enqueue(db: Database, payload: Payload, priority = 0, maxAttempts = 3, runAt: number | null = null, maxRuntimeS: number | null = null, kind: string = "cmd"): number {
+export function enqueue(db: Database, payload: Payload, priority = 0, maxAttempts = 3, runAt: number | null = null, maxRuntimeS: number | null = null, kind: string = "cmd", lane: string | null = null): number {
   const now = Date.now() / 1000;
+  if (lane !== null) {
+    payload.lane = lane;
+  }
   const r = qRun(
     db,
     "INSERT INTO jobs(kind,payload,priority,run_at,attempts,max_attempts,created_at,max_runtime_s) VALUES(?,?,?,?,?,?,?,?)",
@@ -659,7 +696,9 @@ export function enqueue(db: Database, payload: Payload, priority = 0, maxAttempt
 
 function usedByKey(db: Database): Record<string, number> {
   const out: Record<string, number> = {};
-  for (const row of qAll(db, "SELECT key, COUNT(*) AS c FROM leases GROUP BY key", []) as KeyCostRow[]) {
+  // Cost-weighted, not row-counted: machine-key leases carry the lane's claim
+  // cost (which can be fractional), so COUNT(*) would under-count packed lanes.
+  for (const row of qAll(db, "SELECT key, COALESCE(SUM(cost),0) AS c FROM leases GROUP BY key", []) as KeyCostRow[]) {
     out[row.key] = row.c;
   }
   return out;
@@ -680,6 +719,27 @@ export function claim(db: Database, owner: string): Parsed | null {
   if ((used[machineKey] === undefined ? 0 : used[machineKey]) >= machineCap(db)) {
     return null;
   }
+  // Per-lane subcaps: a lane that has spent its [lanes] budget blocks only its
+  // own class of work; other lanes and unlaned jobs keep claiming. Lane usage
+  // is cost-weighted and attributed by re-deriving each holder job's lane.
+  const lanes = cfg.lanesConfig();
+  const laneUsed: Record<string, number> = {};
+  if (Object.keys(lanes).length > 0) {
+    for (const r of qAll(db, "SELECT owner_id, cost FROM leases WHERE key=?", [machineKey]) as { owner_id: string; cost: number }[]) {
+      if (!r.owner_id.startsWith("job:")) {
+        continue;
+      }
+      const holderJid = Number(r.owner_id.slice(4));
+      const holderRow = qOne(db, "SELECT kind, payload FROM jobs WHERE id=?", [holderJid]) as { kind: string; payload: string } | null;
+      if (holderRow === null) {
+        continue;
+      }
+      const holderLane = jobLane(holderRow.kind, JSON.parse(holderRow.payload) as Payload);
+      if (holderLane !== null) {
+        laneUsed[holderLane] = (laneUsed[holderLane] === undefined ? 0 : laneUsed[holderLane]) + r.cost;
+      }
+    }
+  }
   // Aging (config.toml [scheduler]): boost = min(ceiling, age/period) when
   // aging="linear", else 0. "off" keeps the byte-identical historical SQL.
   const sched = cfg.agingConfig();
@@ -698,8 +758,19 @@ export function claim(db: Database, owner: string): Parsed | null {
   for (const row of rows) {
     const jid = row.id;
     const payload = JSON.parse(row.payload) as Payload;
+    const lane = jobLane(row.kind, payload);
+    const claimCost = machineClaimCost(row.kind, payload);
     const keys = slotKeys(payload);
     let blocked = false;
+    // Lane subcap: skip only this job when its lane is spent; the loop goes on
+    // to the next eligible job instead of returning, so one full lane never
+    // starves the others.
+    if (lane !== null) {
+      const laneLimit = lanes[lane] ?? machineCap(db);
+      if ((laneUsed[lane] === undefined ? 0 : laneUsed[lane]) + claimCost > laneLimit) {
+        continue;
+      }
+    }
     for (const k of keys) {
       if (k.startsWith("repo:") && (used[k] === undefined ? 0 : used[k]) >= repoCap(db)) {
         blocked = true;
@@ -736,6 +807,9 @@ export function claim(db: Database, owner: string): Parsed | null {
       deadlineAt = now + remaining;
     }
     const exp = now + LEASE_S;
+    if (lane !== null) {
+      laneUsed[lane] = (laneUsed[lane] === undefined ? 0 : laneUsed[lane]) + claimCost;
+    }
     qRun(db, "UPDATE jobs SET status='running', attempts=attempts+1, lease_owner=?, lease_expires_at=?, claim_at=?, deadline_at=? WHERE id=?", [
       owner,
       exp,
@@ -746,7 +820,7 @@ export function claim(db: Database, owner: string): Parsed | null {
     {
       using insSlot = db.prepareRaw("INSERT INTO leases(grant_id,key,owner_id,cost,acquired_at,lease_expires_at) VALUES(?,?,?,?,?,?)");
       for (const k of keys) {
-        insSlot.run(["job:" + jid + ":" + k, k, "job:" + jid, 1, now, exp]);
+        insSlot.run(["job:" + jid + ":" + k, k, "job:" + jid, k === machineKey ? claimCost : 1, now, exp]);
       }
     }
     const attempt = (

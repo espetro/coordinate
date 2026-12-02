@@ -7,9 +7,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { env } from "./env.ts";
 import * as q from "./queue.ts";
-import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, type JobQuery, type SortKey } from "./readmodel.ts";
+import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, fmtCost, type JobQuery, type SortKey } from "./readmodel.ts";
 import { renderJobsTable } from "./format-table.ts";
-import { ConfigError, defaultMaxRuntimeS, observabilityMode, parseDurationSecs, validateConfig as cfgValidate } from "./config.ts";
+import { ConfigError, defaultMaxRuntimeS, observabilityMode, parseCost, parseDurationSecs, validateConfig as cfgValidate } from "./config.ts";
 
 function cfgMode(): string {
   try {
@@ -42,6 +42,7 @@ function usage(): string {
     "                      until then\n" +
     "  --wait-on EVENT     park the job immediately on this event id\n" +
     "  --slot KEY          extra tool-level slot key (repeatable), e.g. --slot tool:vitest\n" +
+    "  --lane NAME         budget lane to claim ([lanes] config); defaults to the job kind when a lane of that name exists\n" +
     "  --shell             cmd is ONE string, stored and run verbatim via sh -c\n"
   );
 }
@@ -177,17 +178,18 @@ interface Opts {
   acp: string | null;
   prompt: string | null;
   registry: string | null;
+  lane: string | null;
 }
 
 function opts(): Opts {
-  return { cwd: null, repo: null, priority: 0, maxAttempts: 3, maxRuntime: null, runAt: null, waitOn: null, shell: false, selfFlag: false, slots: [], acp: null, prompt: null, registry: null };
+  return { cwd: null, repo: null, priority: 0, maxAttempts: 3, maxRuntime: null, runAt: null, waitOn: null, shell: false, selfFlag: false, slots: [], acp: null, prompt: null, registry: null, lane: null };
 }
 
 function isEnqueueOption(name: string): boolean {
   return (
     name === "--cwd" || name === "--repo" || name === "--priority" || name === "--max-attempts" ||
     name === "--max-runtime" || name === "--run-at" || name === "--wait-on" || name === "--shell" || name === "--slot" ||
-    name === "--acp" || name === "--prompt" || name === "--registry"
+    name === "--acp" || name === "--prompt" || name === "--registry" || name === "--lane"
   );
 }
 
@@ -202,6 +204,17 @@ function parseIntArg(raw: string, flag: string): number {
     fail("enqueue " + flag + ": invalid int value: " + JSON.stringify(raw));
   }
   return n;
+}
+
+// CLI cost flags: one shared rule (finite, positive, multiple of 0.25) via
+// config.parseCost, so a bad value fails with the rule text instead of
+// silently joining the lease table.
+function parseCostFlag(raw: string): number {
+  try {
+    return parseCost(raw, "--cost");
+  } catch (e) {
+    fail(String(e instanceof Error ? e.message : e));
+  }
 }
 
 async function main(): Promise<void> {
@@ -317,6 +330,8 @@ async function main(): Promise<void> {
         o.shell = true;
       } else if (name === "--slot") {
         o.slots.push(need());
+      } else if (name === "--lane") {
+        o.lane = need();
       } else if (name === "--acp") {
         o.acp = need();
       } else if (name === "--prompt") {
@@ -344,7 +359,7 @@ async function main(): Promise<void> {
         r["registry"] = o.registry;
       }
       const cap = maxRuntimeS(o.maxRuntime);
-      const jid = q.enqueue(db, payload, o.priority, o.maxAttempts, runAtSecs(o.runAt), cap > 0 ? cap : null, "acp");
+      const jid = q.enqueue(db, payload, o.priority, o.maxAttempts, runAtSecs(o.runAt), cap > 0 ? cap : null, "acp", o.lane);
       if (o.waitOn !== null) {
         q.waitOn(db, jid, o.waitOn);
       }
@@ -365,7 +380,7 @@ async function main(): Promise<void> {
       payload.slots = o.slots;
     }
     const cap = maxRuntimeS(o.maxRuntime);
-    const jid = q.enqueue(db, payload, o.priority, o.maxAttempts, runAtSecs(o.runAt), cap > 0 ? cap : null);
+    const jid = q.enqueue(db, payload, o.priority, o.maxAttempts, runAtSecs(o.runAt), cap > 0 ? cap : null, "cmd", o.lane);
     if (o.waitOn !== null) {
       q.waitOn(db, jid, o.waitOn);
     }
@@ -653,7 +668,7 @@ async function main(): Promise<void> {
         "caps: machine " + String(rec.machine_cap) + ", repo " + String(rec.repo_cap) + "\n",
       );
       for (const s of rec.slots) {
-        process.stdout.write("slot " + s.key + ": " + String(s.cost) + "/" + String(s.limit) + "\n");
+        process.stdout.write("slot " + s.key + ": " + fmtCost(s.cost) + "/" + fmtCost(s.limit) + "\n");
       }
     }
   } else if (verb === "wait-on") {
@@ -686,13 +701,13 @@ async function main(): Promise<void> {
       for (let i = 1; i < rest.length; i++) {
         const t = rest[i];
         if (t === "--cost") {
-          cost = parseIntArg(rest[++i], "--cost");
+          cost = parseCostFlag(rest[++i]);
         } else if (t === "--wait") {
           waitDur = rest[++i];
         } else if (t === "--owner") {
           owner = rest[++i];
         } else if (t.startsWith("--cost=")) {
-          cost = parseIntArg(t.slice(7), "--cost");
+          cost = parseCostFlag(t.slice(7));
         } else if (t.startsWith("--wait=")) {
           waitDur = t.slice(7);
         } else if (t.startsWith("--owner=")) {
@@ -707,7 +722,7 @@ async function main(): Promise<void> {
         fail("lease acquire: give a lease key, e.g. coordinate lease acquire tool:vitest --cost 2 --wait 60s");
       }
       if (cost <= 0) {
-        fail("lease acquire --cost: must be a positive integer");
+        fail("lease acquire --cost: must be a positive multiple of 0.25");
       }
       const { slotLimit } = await import("./config.ts");
       const limit = slotLimit(key);
@@ -804,6 +819,7 @@ async function main(): Promise<void> {
     let waitDur: string | null = null;
     let forceKey: string | null = null;
     let forceCost: number | null = null;
+    let costRaw: string | null = null;
     let shellStr: string | null = null;
     let failFast = false;
     let seatLabel: string | null = null;
@@ -817,7 +833,7 @@ async function main(): Promise<void> {
         } else if (t === "--key") {
           forceKey = rest[++i];
         } else if (t === "--cost") {
-          forceCost = parseIntArg(rest[++i], "--cost");
+          costRaw = rest[++i];
         } else if (t === "--fail-fast") {
           // Fail immediately when the slot is full instead of queueing for it.
           // The seat wrapper needs this: a provider that cannot get a seat
@@ -858,13 +874,20 @@ async function main(): Promise<void> {
       argv0 = cmd[0];
     }
     let key: string | null = forceKey;
-    let cost = forceCost === null ? 1 : forceCost;
+    let cost: number;
+    if (costRaw !== null) {
+      cost = parseCostFlag(costRaw);
+    } else {
+      cost = forceCost === null ? 1 : forceCost;
+    }
     if (key === null && argv0 !== null) {
       const resolved = tc.which(argv0);
       const m = tc.matchToolClass(resolved === null ? argv0 : resolved);
       if (m !== null) {
         key = tc.toolSlotKey(m.cls, tc.projectKey(null));
-        cost = forceCost === null ? m.cost : forceCost;
+        if (costRaw === null && forceCost === null) {
+          cost = m.cost;
+        }
       }
     }
     const runChild = async (): Promise<number> => {

@@ -399,7 +399,7 @@ function capBlocker(db: Database, job: q.Job, payload: Record<string, unknown>):
     const usedCost = used.length === 0 ? 0 : used[0].c;
     const limit = q.slotCapacity(key);
     if (usedCost + 1 > limit) {
-      return { reason: "tool_slot", detail: "the slot " + key + " is full (" + String(usedCost) + "/" + String(limit) + ")" };
+      return { reason: "tool_slot", detail: "the slot " + key + " is full (" + fmtCost(usedCost) + "/" + fmtCost(limit) + ")" };
     }
   }
   return null;
@@ -479,7 +479,13 @@ export function health(db: Database): HealthRecord {
   };
 }
 
-// The capacity of a slot key: the machine cap for the machine key, the repo
+// Presentation-only: strip binary floating point noise from a cost sum
+// (0.30000000000000004 -> 0.3). Never applied to stored values; JSON output
+// keeps raw sums so scripts see exact numbers.
+export function fmtCost(v: number): string {
+  return String(Number(v.toFixed(4)));
+}
+
 // cap for a repo key, the configured limit for the static tool slots.
 function slotLimitFor(key: string, machineCap: number, repoCap: number): number {
   if (key.startsWith("machine:")) {
