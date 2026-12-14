@@ -111,22 +111,21 @@ coordinate jobs --watch       # repaint the human table every second; Ctrl-C exi
 
 ## The triage screen
 
-`coordinate tui` shows the same table and job details as `coordinate jobs`. Its actions use the same queue operations as the CLI and record the same events. It's keyboard only and fails with `tui: stdout is not a terminal; use coordinate jobs (or jobs --json) instead` when stdout isn't a terminal.
+`coordinate tui` shows the same jobs and job details as `coordinate jobs`, drawn with [tui](https://github.com/vercel-labs/tui). Its actions use the same queue operations as the CLI and record the same events. The mouse works too: click a row, scroll the table, and use the buttons in the dialogs. It fails with `tui: stdout is not a terminal; use coordinate jobs (or jobs --json) instead` when stdout isn't a terminal.
 
 | Key | Action |
 | --- | --- |
-| arrows or Ctrl-N / Ctrl-P | Move the selection |
-| `/` | Filter jobs by metadata substring (the same search as `jobs --search`) |
-| `s` | Cycle the sort (id, created, priority, status, runtime) |
-| `f` | Cycle the state filter (all, queued, running, waiting, failed, dead, done, timed_out) |
-| enter | Toggle the details pane: decoded metadata, the computed `why`, recent events and the end of the newest stdout |
-| `r` | Refresh |
-| `x` | Cancel the selected job, after a y/n confirmation |
-| `R` | Retry (requeue) the selected failed or dead job, after a y/n confirmation |
+| arrows, Ctrl-N / Ctrl-P, PageUp / PageDown | Move the highlight |
+| `j` / `k` | Move the highlight (vim style) |
+| `/` | Focus the filter field (the same search as `jobs --search`); it filters as you type |
+| state / sort selects, or `f` / `s` | Change the state filter (all, queued, running, waiting, failed, dead, done, timed_out) and the sort (id, created, priority, status, runtime) |
+| enter | Open the details dialog: decoded metadata, the computed `why`, recent events and the end of the newest stdout |
+| `x` | Cancel the selected job, after a confirmation dialog |
+| `R` | Retry (requeue) the selected failed or dead job, after a confirmation dialog |
 | `e` | Prompt for an event name and release it (the same as `coordinate release EVENT`) |
 | `q` or Ctrl-C | Quit |
 
-The screen updates about once a second. For scripts, use `jobs --json` and `events`.
+Tab moves between the filter field, the selects and the table; a details pane on wide terminals shows the highlighted job at all times. The screen updates about once a second. For scripts, use `jobs --json` and `events`.
 
 ## TUI hooks
 

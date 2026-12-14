@@ -27,7 +27,7 @@ function pad(s: string, width: number): string {
 
 // A short human command summary from the decoded payload: the cmd array
 // joined, or the shell string, or the ACP agent, or a placeholder.
-function commandSummary(payload: Record<string, unknown>): string {
+export function commandSummary(payload: Record<string, unknown>): string {
   const cmd = payload["cmd"];
   if (typeof cmd === "string") {
     return cmd;
@@ -47,7 +47,7 @@ function commandSummary(payload: Record<string, unknown>): string {
 }
 
 // Relative age in compact units: 42s, 5m, 3h, 2d. Times are epoch seconds.
-function age(now: number, ts: number): string {
+export function jobAge(now: number, ts: number): string {
   const d = Math.max(0, Math.floor(now - ts));
   if (d < 60) {
     return String(d) + "s";
@@ -78,7 +78,7 @@ export function renderJobsTable(records: JobRecord[], opts?: TableOptions): stri
     rows.push([
       String(r.id),
       r.status,
-      age(now, r.created_at),
+      jobAge(now, r.created_at),
       String(r.attempts) + "/" + String(r.max_attempts),
       String(r.priority),
       r.waiting_on === null ? "-" : r.waiting_on,

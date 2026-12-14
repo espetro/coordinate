@@ -1,9 +1,9 @@
-// The triage TUI: one screen, keyboard only, hand-rolled ANSI. It reads the
-// shared read model (readmodel.ts queryJobs/whyJob/jobLogs) and renders with
-// the same table renderer as `coordinate jobs` (format-table.ts), so the TUI
-// is a view of the contract and not a second query path. Mutations go through
-// the same queue operations (queue.ts cancel/retryDead/release) as the CLI,
-// so the events stay accurate.
+// The triage TUI, drawn with vercel-labs/tui: a toolbar (state and sort
+// selects, an always-visible filter field), a jobs table with mouse support,
+// a details pane, and dialogs for confirms and the release prompt. It reads
+// the shared read model (readmodel.ts queryJobs/whyJob/jobLogs) and mutates
+// through the same queue operations (queue.ts cancel/retryDead/release) as
+// the CLI, so the events stay accurate.
 //
 // Hooks are external commands only, read from [tui] hooks in config.toml.
 // A hook command receives the selected job's v1 JSON on stdin and may use the
@@ -12,10 +12,26 @@
 
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as readline from "node:readline";
+import {
+  Button,
+  center,
+  createKeymap,
+  Dialog,
+  drawHelp,
+  type Frame,
+  type Key,
+  Input,
+  type KeyBinding,
+  runApp,
+  Select,
+  split,
+  Table,
+  type TableRow,
+  text,
+} from "tui";
 import * as cfg from "./config.ts";
 import * as q from "./queue.ts";
-import { renderJobsTable } from "./format-table.ts";
+import { commandSummary, jobAge } from "./format-table.ts";
 import { jobLogs, queryJobs, whyJob, type JobQuery, type JobRecord, type SortKey } from "./readmodel.ts";
 import type { Database } from "@cutils/sqlite";
 
@@ -76,21 +92,34 @@ export function runHook(cmd: string, job: JobRecord): { status: number | null; s
   return { status: r.status, stderr: String(r.stderr || "").slice(0, 400) };
 }
 
-export type Mode = "list" | "details" | "confirm" | "event" | "filter";
-
 export interface TuiState {
-  sel: number; // selected index into the visible rows
   filter: string;
   sortIdx: number;
-  stateIdx: number; // index into STATES
-  mode: Mode;
+  stateIdx: number;
+  /** The highlighted job's id; stable across re-sorts and refreshes. */
+  selectedId: number | null;
+  /** Which dialog is open, if any. */
+  dialog: "details" | "confirm" | "release" | null;
+  /** The pending confirm's action while dialog === "confirm". */
   confirmAction: "cancel" | "retry" | null;
-  eventName: string;
-  status: string; // one-line feedback at the bottom
+  /** The job a confirm/details dialog acts on. */
+  dialogJobId: number | null;
+  releaseName: string;
+  status: string;
 }
 
 export function initialState(): TuiState {
-  return { sel: 0, filter: "", sortIdx: 0, stateIdx: 0, mode: "list", confirmAction: null, eventName: "", status: "" };
+  return {
+    filter: "",
+    sortIdx: 0,
+    stateIdx: 0,
+    selectedId: null,
+    dialog: null,
+    confirmAction: null,
+    dialogJobId: null,
+    releaseName: "",
+    status: "",
+  };
 }
 
 export function buildQuery(s: TuiState): JobQuery {
@@ -104,245 +133,23 @@ export function buildQuery(s: TuiState): JobQuery {
 }
 
 export function visibleJobs(s: TuiState, db: Database): JobRecord[] {
-  const rows = queryJobs(db, buildQuery(s));
-  if (s.sel >= rows.length) {
-    s.sel = Math.max(0, rows.length - 1);
-  }
-  return rows;
+  return queryJobs(db, buildQuery(s));
 }
 
-// The reducer: applies one keypress to the state, optionally mutating the
-// queue through the same operations the CLI verbs use. `job` is the currently
-// selected record, or null when the list is empty. Returns true when the
-// screen must be repainted.
-export interface KeyResult {
-  repaint: boolean;
-  selected: JobRecord | null;
-  quit: boolean;
+function detailsLines(job: JobRecord, db: Database, width: number): string[] {
+  return renderDetails(job, db, width).split("\n");
 }
 
-export function handleKey(
-  s: TuiState,
-  key: readline.Key,
-  db: Database,
-  hooks: TuiHooks,
-): KeyResult {
-  const rows = visibleJobs(s, db);
-  const selRow: JobRecord | null = rows.length > 0 && s.sel >= 0 ? rows[s.sel] : null;
-  const name = typeof key.name === "string" ? key.name : "";
-  const seq = typeof key.sequence === "string" ? key.sequence : "";
-  const ctrl = key.ctrl === true;
-  const repaintStart = true;
-
-  // modes with their own input handling
-  if (s.mode === "confirm") {
-    s.mode = "list";
-    if (seq === "y" || seq === "Y") {
-      if (selRow !== null && s.confirmAction === "cancel") {
-        if (q.cancel(db, selRow.id)) {
-          s.status = "cancelled " + String(selRow.id);
-        } else {
-          s.status = "cancel: not cancellable";
-        }
-      } else if (selRow !== null && s.confirmAction === "retry") {
-        const ids = q.retryDead(db, selRow.id);
-        s.status = ids.length > 0 ? "requeued " + String(selRow.id) : "retry: not failed or dead";
-      }
-    } else {
-      s.status = "";
-    }
-    s.confirmAction = null;
-    return { repaint: repaintStart, selected: null, quit: false };
-  }
-  if (s.mode === "event") {
-    if (name === "return" || seq === "\r") {
-      const ev = s.eventName;
-      s.mode = "list";
-      s.eventName = "";
-      if (ev !== "") {
-        const ids = q.release(db, ev);
-        s.status = ids.length > 0 ? "released " + String(ids.length) + " job(s) on " + ev : "release: nothing waiting on " + ev;
-      }
-      return { repaint: repaintStart, selected: null, quit: false };
-    }
-    if (name === "escape") {
-      s.mode = "list";
-      s.eventName = "";
-      s.status = "";
-      return { repaint: repaintStart, selected: null, quit: false };
-    }
-    if (name === "backspace" || seq === "\x7f") {
-      s.eventName = s.eventName.slice(0, Math.max(0, s.eventName.length - 1));
-      return { repaint: repaintStart, selected: null, quit: false };
-    }
-    if (seq.length === 1 && seq >= " " && !ctrl) {
-      s.eventName = s.eventName + seq;
-      return { repaint: repaintStart, selected: null, quit: false };
-    }
-    return { repaint: false, selected: null, quit: false };
-  }
-  if (s.mode === "filter") {
-    if (name === "return" || name === "escape" || seq === "\r") {
-      s.mode = "list";
-      s.sel = 0;
-      return { repaint: repaintStart, selected: null, quit: false };
-    }
-    if (name === "backspace" || seq === "\x7f") {
-      s.filter = s.filter.slice(0, Math.max(0, s.filter.length - 1));
-      s.sel = 0;
-      return { repaint: repaintStart, selected: null, quit: false };
-    }
-    if (seq.length === 1 && seq >= " " && !ctrl) {
-      s.filter = s.filter + seq;
-      s.sel = 0;
-      return { repaint: repaintStart, selected: null, quit: false };
-    }
-    return { repaint: false, selected: null, quit: false };
-  }
-
-  // list mode keys
-  if (ctrl && name === "n") {
-    if (s.sel < rows.length - 1) {
-      s.sel = s.sel + 1;
-    }
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (ctrl && name === "p") {
-    if (s.sel > 0) {
-      s.sel = s.sel - 1;
-    }
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (name === "down" || name === "up") {
-    const delta = name === "down" ? 1 : -1;
-    const next = s.sel + delta;
-    if (next >= 0 && next < rows.length) {
-      s.sel = next;
-    }
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (seq === "/") {
-    s.mode = "filter";
-    return { repaint: repaintStart, selected: null, quit: false };
-  }
-  if (seq === "s") {
-    s.sortIdx = (s.sortIdx + 1) % SORTS.length;
-    s.status = "sort " + (SORTS[s.sortIdx] ?? "id");
-    return { repaint: repaintStart, selected: null, quit: false };
-  }
-  if (seq === "f") {
-    s.stateIdx = (s.stateIdx + 1) % STATES.length;
-    s.sel = 0;
-    s.status = "state " + (STATES[s.stateIdx] ?? "all");
-    return { repaint: repaintStart, selected: null, quit: false };
-  }
-  if (name === "return" || seq === "\r") {
-    s.mode = s.mode === "details" ? "list" : "details";
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (seq === "r") {
-    s.status = "refreshed";
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (seq === "x") {
-    if (selRow === null) {
-      return { repaint: false, selected: null, quit: false };
-    }
-    s.mode = "confirm";
-    s.confirmAction = "cancel";
-    s.status = "cancel job " + String(selRow.id) + "? y/n";
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (seq === "R") {
-    if (selRow === null) {
-      return { repaint: false, selected: null, quit: false };
-    }
-    s.mode = "confirm";
-    s.confirmAction = "retry";
-    s.status = "retry job " + String(selRow.id) + "? y/n";
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (seq === "e") {
-    s.mode = "event";
-    s.eventName = "";
-    s.status = "release event:";
-    return { repaint: repaintStart, selected: null, quit: false };
-  }
-  if (seq.length === 1 && hooks[seq] !== undefined && selRow !== null) {
-    // hook keys are lowercase letters not already bound; the command runs and
-    // its stderr surfaces in the status line, like a tiny printf pane
-    const expanded = expandHook(hooks[seq] as string, selRow);
-    const res = runHook(expanded, selRow);
-    s.status = "hook " + seq + " -> rc " + String(res.status) + (res.stderr === "" ? "" : ": " + res.stderr);
-    return { repaint: repaintStart, selected: selRow, quit: false };
-  }
-  if (seq === "q" || (ctrl && name === "c")) {
-    return { repaint: false, selected: null, quit: true };
-  }
-  return { repaint: repaintStart, selected: selRow, quit: false };
-}
-
-// Render the full screen into one buffer string: header, table, optional
-// details pane, one status/footer line. Pure: it takes rows and state, so the
-// tests can render without a terminal.
-export function renderScreen(s: TuiState, rows: JobRecord[], db: Database, cols: number, hooks: TuiHooks): string {
-  const now = Date.now() / 1000;
-  const selRow: JobRecord | null = rows.length > 0 && s.sel >= 0 ? rows[s.sel] : null;
-  let out = "";
-  // header: filter/sort/state and the selection
-  const stateName = STATES[s.stateIdx] ?? "all";
-  out = out + "coordinate  filter=" + (s.filter === "" ? "-" : s.filter) + "  sort=" + (SORTS[s.sortIdx] ?? "id") + "  state=" + stateName;
-  out = out + "  " + String(rows.length) + " job(s)\n";
-  // the same table renderer `coordinate jobs` uses, selected row marked
-  const table = renderJobsTable(rows, { cmdWidth: Math.max(10, cols - 60 > 10 ? cols - 60 : 20), now });
-  const tableLines = table.split("\n");
-  for (let i = 0; i < tableLines.length; i++) {
-    const line = tableLines[i] ?? "";
-    if (line === "" && i === tableLines.length - 1) {
-      continue;
-    }
-    if (i === s.sel + 1) {
-      out = out + "> " + line + "\n";
-    } else {
-      out = out + "  " + line + "\n";
-    }
-  }
-  if (s.mode === "details" && selRow !== null) {
-    out = out + renderDetails(selRow, db, cols) + "\n";
-  }
-  // footer
-  const hookNames = Object.keys(hooks).sort();
-  out = out + "[ctrl-n/ctrl-p or arrows] move  / filter  s sort  f state  enter details  r refresh  x cancel  R retry  e release  q quit";
-  out = out + (hookNames.length > 0 ? "  hooks: " + hookNames.join(",") : "") + "\n";
-  if (s.status !== "") {
-    out = out + s.status + "\n";
-  }
-  if (s.mode === "filter") {
-    out = out + "/" + s.filter + "\n";
-  }
-  if (s.mode === "event") {
-    out = out + "release event: " + s.eventName + "\n";
-  }
-  if (s.mode === "confirm" && s.confirmAction !== null) {
-    out = out + s.status + "\n";
-  }
-  return out;
-}
-
-// The details pane: decoded metadata, the computed why, recent events and the
+// The details body: decoded metadata, the computed why, recent events and the
 // end of the newest attempt's stdout. Same sources as `why` and `logs`.
 export function renderDetails(job: JobRecord, db: Database, cols: number): string {
   const width = Math.max(20, cols - 2);
-  let out = "\n-- job " + String(job.id) + " (" + job.kind + ", " + job.status + ") --\n";
+  let out = "-- job " + String(job.id) + " (" + job.kind + ", " + job.status + ") --\n";
   const cwd = typeof job.payload["cwd"] === "string" ? (job.payload["cwd"] as string) : "-";
   const repo = typeof job.payload["repo"] === "string" ? (job.payload["repo"] as string) : "-";
-  const cmd = typeof job.payload["cmd"] === "string"
-    ? (job.payload["cmd"] as string)
-    : Array.isArray(job.payload["cmd"])
-      ? (job.payload["cmd"] as unknown[]).join(" ")
-      : "-";
+  const cmd = commandSummary(job.payload);
   out = out + "cwd " + cwd + "  repo " + repo + "\n";
-  out = out + "cmd " + cmd.slice(0, width) + "\n";
+  out = out + "cmd " + (cmd === "" ? "-" : cmd.slice(0, width)) + "\n";
   out = out + "attempts " + String(job.attempts) + "/" + String(job.max_attempts) + "  priority " + String(job.priority);
   out = out + "  runtime " + String(Math.round(job.runtime_used_s)) + "s";
   if (job.deadline_in_s !== null) {
@@ -384,78 +191,544 @@ export function renderDetails(job: JobRecord, db: Database, cols: number): strin
   return out;
 }
 
-// The live loop: raw mode keypresses, full repaints with cursor home and
-// clear. Returns when the user presses q or Ctrl-C. Caller has already
-// verified stdout is a TTY.
-export function runTui(db: Database, hooks: TuiHooks): void {
-  // scriptc lowers the keypress surface only on process.stdin itself; a
-  // stream alias defeats the lowering (SC2020), so this loop spells
-  // process.stdin out at every call site.
-  const stdout = process.stdout;
-  readline.emitKeypressEvents(process.stdin);
-  if (process.stdin.isTTY === true) {
-    process.stdin.setRawMode(true);
-    // raw mode already switches the stream into flowing; an explicit
-    // .resume() has no scriptc lowering on the native stdin stream (SC2020 at
-    // runtime) and is not needed under a TTY.
-  }
+export interface TuiAppOptions {
+  /** Called for the quit action; runTui wires it to the app handle. */
+  quit?: () => void;
+}
+
+// The app half of the TUI: view + keys over one TuiState, with the queue
+// mutations behind it. createTestApp and runApp both drive this pair, so the
+// tests exercise the same code the terminal runs.
+export function createTuiApp(db: Database, hooks: TuiHooks, opts: TuiAppOptions = {}) {
   const st = initialState();
-  let quit = false;
-  let pending: KeyResult | null = null;
-  const repaint = (): void => {
-    const rows = visibleJobs(st, db);
-    const cols = typeof stdout.columns === "number" ? stdout.columns : 80;
-    stdout.write("\x1b[H\x1b[2J" + renderScreen(st, rows, db, cols, hooks));
+  // The rows and table api of the last drawn frame: key handlers run between
+  // frames and need them for j/k motion and hook lookups.
+  let lastRows: JobRecord[] = [];
+  let tableNavigate: ((key: Key) => boolean) | null = null;
+  let tableHighlight: ((value: string) => boolean) | null = null;
+
+  const selected = (): JobRecord | null => {
+    if (st.selectedId === null) {
+      return null;
+    }
+    return lastRows.find((r) => r.id === st.selectedId) ?? null;
   };
-  const onKey = (ch: string | undefined, key: readline.Key): void => {
-    if (key === undefined) {
+
+  const dialogJob = (): JobRecord | null => {
+    if (st.dialogJobId === null) {
+      return null;
+    }
+    return lastRows.find((r) => r.id === st.dialogJobId) ?? null;
+  };
+
+  const openConfirm = (action: "cancel" | "retry"): void => {
+    const job = selected();
+    if (job === null) {
       return;
     }
-    void ch;
-    pending = handleKey(st, key, db, hooks);
-    if (pending.quit === true) {
-      quit = true;
+    st.dialog = "confirm";
+    st.confirmAction = action;
+    st.dialogJobId = job.id;
+  };
+
+  const runConfirm = (): void => {
+    const job = dialogJob();
+    const action = st.confirmAction;
+    st.dialog = null;
+    st.confirmAction = null;
+    st.dialogJobId = null;
+    if (job === null || action === null) {
+      return;
+    }
+    if (action === "cancel") {
+      st.status = q.cancel(db, job.id) ? "cancelled " + String(job.id) : "cancel: not cancellable";
+    } else {
+      const ids = q.retryDead(db, job.id);
+      st.status = ids.length > 0 ? "requeued " + String(job.id) : "retry: not failed or dead";
     }
   };
-  process.stdin.on("keypress", onKey);
-  const sleepMs = (ms: number): { promise: Promise<void>; cancel: () => void } => {
-    let t: ReturnType<typeof setTimeout> | null = null;
-    const promise = new Promise<void>((res) => {
-      t = setTimeout(res, ms);
-    });
-    return { promise, cancel: () => { if (t !== null) clearTimeout(t); } };
+
+  const runRelease = (): void => {
+    const name = st.releaseName;
+    st.dialog = null;
+    st.releaseName = "";
+    if (name === "") {
+      return;
+    }
+    const ids = q.release(db, name);
+    st.status = ids.length > 0 ? "released " + String(ids.length) + " job(s) on " + name : "release: nothing waiting on " + name;
   };
-  repaint();
-  let tick = sleepMs(1000);
-  const loop = (): Promise<void> =>
-    tick.promise.then(() => {
-      if (quit) {
-        return;
-      }
-      if (pending !== null) {
-        const p = pending;
-        pending = null;
-        if (p.repaint) {
-          repaint();
+
+  const runHookKey = (name: string): void => {
+    const job = selected();
+    const cmd = hooks[name];
+    if (job === null || cmd === undefined) {
+      return;
+    }
+    const res = runHook(expandHook(cmd, job), job);
+    st.status = "hook " + name + " -> rc " + String(res.status) + (res.stderr === "" ? "" : ": " + res.stderr);
+  };
+
+  const hasJob = (): boolean => selected() !== null;
+
+  const keymap = createKeymap([
+    { keys: "/", action: "filter", description: "filter" },
+    { keys: "f", action: "cycle-state", description: "state" },
+    { keys: "s", action: "cycle-sort", description: "sort" },
+    { keys: "x", action: "cancel", description: "cancel", when: hasJob },
+    { keys: "shift+r", action: "retry", description: "retry", when: hasJob },
+    { keys: "e", action: "release", description: "release" },
+    { keys: "enter", action: "details", description: "details", when: hasJob },
+    { keys: "r", action: "refresh" },
+    { keys: "q", action: "quit", description: "quit" },
+    { keys: "escape", action: "blur" },
+    ...Object.keys(hooks)
+      .toSorted()
+      .map((name): KeyBinding => ({
+        keys: name,
+        action: "hook:" + name,
+        description: hooks[name] ?? name,
+        when: hasJob,
+      })),
+  ]);
+
+  const moveSelection = (delta: number): void => {
+    if (lastRows.length === 0 || st.selectedId === null) {
+      return;
+    }
+    const i = lastRows.findIndex((r) => r.id === st.selectedId);
+    const next = lastRows[i + delta];
+    if (next !== undefined) {
+      tableHighlight?.(String(next.id));
+    }
+  };
+
+  function dispatch(action: string, key: Key, frame: Frame): boolean {
+    if (action.startsWith("hook:")) {
+      runHookKey(action.slice(5));
+      return true;
+    }
+    switch (action) {
+      case "filter":
+        frame.focus("filter");
+        return true;
+      case "blur":
+        frame.focus("jobs");
+        return true;
+      case "cycle-state":
+        st.stateIdx = (st.stateIdx + 1) % STATES.length;
+        st.selectedId = null;
+        st.status = "state " + (STATES[st.stateIdx] ?? "all");
+        return true;
+      case "cycle-sort":
+        st.sortIdx = (st.sortIdx + 1) % SORTS.length;
+        st.status = "sort " + (SORTS[st.sortIdx] ?? "id");
+        return true;
+      case "cancel":
+        openConfirm("cancel");
+        return true;
+      case "retry":
+        openConfirm("retry");
+        return true;
+      case "release":
+        st.dialog = "release";
+        st.releaseName = "";
+        return true;
+      case "refresh":
+        st.status = "refreshed";
+        return true;
+      case "details": {
+        const job = selected();
+        if (job !== null) {
+          st.dialog = "details";
+          st.dialogJobId = job.id;
         }
-      } else {
-        // periodic refresh keeps ages and running states honest
-        repaint();
+        return true;
       }
-      const next = sleepMs(1000);
-      tick = next;
-      return loop();
-    });
-  const done = loop();
-  // On exit restore cooked mode so the shell is usable, then exit explicitly:
-  // removeListener and pause() have no scriptc lowering on the native stdin
-  // stream (SC2020 at runtime), so the still-attached keypress listener would
-  // otherwise keep the process alive after q.
-  const cleanup = (): void => {
-    if (process.stdin.isTTY === true) {
-      process.stdin.setRawMode(false);
+      case "quit":
+        if (opts.quit !== undefined) {
+          opts.quit();
+        }
+        return true;
+      default:
+        return false;
     }
-    process.exit(0);
-  };
-  void done.then(cleanup);
+  }
+
+  function keys(key: Key, frame: Frame): boolean {
+    // j/k move the highlight while the jobs table (or nothing) has the focus;
+    // inside the filter or a select the letters are the part's own input.
+    if (
+      key.name === "char" &&
+      !key.ctrl &&
+      !key.alt &&
+      (key.text === "j" || key.text === "k")
+    ) {
+      const focused = frame.focused;
+      if (focused === "" || focused.startsWith("jobs")) {
+        moveSelection(key.text === "j" ? 1 : -1);
+        return true;
+      }
+      return false;
+    }
+    // Arrows fall through to the app while the filter or a select has the
+    // focus: keep them on the job highlight, as the table would do itself.
+    if ((key.name === "up" || key.name === "down") && frame.focused !== "" && !frame.focused.startsWith("jobs")) {
+      return tableNavigate?.(key) ?? false;
+    }
+    const action = keymap.handle(key);
+    if (action === null) {
+      return false;
+    }
+    return dispatch(action, key, frame);
+  }
+
+  function view(frame: Frame): void {
+    const rows = visibleJobs(st, db);
+    lastRows = rows;
+    if (rows.length === 0) {
+      st.selectedId = null;
+    } else if (st.selectedId === null || !rows.some((r) => r.id === st.selectedId)) {
+      st.selectedId = rows[0]?.id ?? null;
+    }
+    const now = Date.now() / 1000;
+    const muted = frame.theme.muted;
+    const cols = frame.rect.columns;
+    const selStr = st.selectedId === null ? "" : String(st.selectedId);
+
+    const [header, toolbar, body, footer] = split(frame.rect, "rows", [1, 1, -1, 1]);
+
+    // Header: the tool, and how many jobs the query sees.
+    let hx = text(frame, header.x + 1, header.y, "coordinate", frame.theme.primary);
+    hx = text(frame, hx + 1, header.y, String(rows.length) + " job" + (rows.length === 1 ? "" : "s"), muted);
+    const sel = selected();
+    if (sel !== null) {
+      const label = "job " + String(sel.id) + " · " + sel.status;
+      text(frame, header.x + header.columns - label.length - 1, header.y, label, muted);
+    }
+
+    // Toolbar: state and sort selects, then the filter field taking the rest.
+    const t = { x: toolbar.x + 1, y: toolbar.y, columns: toolbar.columns - 2, rows: 1 };
+    let cx = t.x;
+    cx = text(frame, cx, t.y, "state", muted) + 1;
+    Select.Root(
+      frame,
+      {
+        id: "state",
+        label: "State",
+        items: STATES.map((s) => ({ value: s, label: s })),
+        value: STATES[st.stateIdx] ?? "all",
+        typeahead: false,
+        onValueChange: (value) => {
+          const i = STATES.indexOf(value);
+          if (i >= 0) {
+            st.stateIdx = i;
+            st.selectedId = null;
+          }
+        },
+      },
+      (root) => Select.Content(root, { x: cx, y: t.y, columns: 13, rows: 1 }),
+    );
+    cx += 14;
+    cx = text(frame, cx, t.y, "sort", muted) + 1;
+    Select.Root(
+      frame,
+      {
+        id: "sort",
+        label: "Sort",
+        items: SORTS.map((s) => ({ value: s, label: s })),
+        value: SORTS[st.sortIdx] ?? "id",
+        typeahead: false,
+        onValueChange: (value) => {
+          const i = SORTS.indexOf(value as SortKey);
+          if (i >= 0) {
+            st.sortIdx = i;
+          }
+        },
+      },
+      (root) => Select.Content(root, { x: cx, y: t.y, columns: 12, rows: 1 }),
+    );
+    cx += 13;
+    cx = text(frame, cx, t.y, "/", muted) + 1;
+    Input.Root(
+      frame,
+      {
+        id: "filter",
+        label: "Filter",
+        value: st.filter,
+        placeholder: "filter jobs",
+        onValueChange: (value) => {
+          st.filter = value;
+          st.selectedId = null;
+        },
+        onSubmit: () => {
+          frame.focus("jobs");
+        },
+        onKey: (key) => {
+          if (key.name === "escape") {
+            frame.focus("jobs");
+            return true;
+          }
+          return false;
+        },
+      },
+      (root) => Input.Field(root, { x: cx, y: t.y, columns: t.x + t.columns - cx, rows: 1 }),
+    );
+
+    // Body: the jobs table, with a details pane on its right when there's room.
+    const wide = body.columns >= 96;
+    const [tableRect, detailRect] = wide ? split(body, "columns", [-1, 38], 1) : [body, null];
+    const tableRows: TableRow[] = rows.map((r) => ({
+      value: String(r.id),
+      cells: [
+        String(r.id),
+        r.status,
+        jobAge(now, r.created_at),
+        r.attempts + "/" + r.max_attempts,
+        String(r.priority),
+        r.waiting_on === null ? "-" : r.waiting_on,
+        commandSummary(r.payload),
+      ],
+    }));
+    Table.Root(
+      frame,
+      {
+        id: "jobs",
+        label: "Jobs",
+        columns: [
+          { label: "ID", width: 5, align: "right" },
+          { label: "STATUS", width: 10 },
+          { label: "AGE", width: 5, align: "right" },
+          { label: "ATT", width: 7, align: "right" },
+          { label: "PRI", width: 4, align: "right" },
+          { label: "WAITING_ON", width: 12 },
+          { label: "COMMAND" },
+        ],
+        rows: tableRows,
+        value: selStr,
+        highlighted: selStr,
+        typeahead: false,
+        autoFocus: true,
+        onHighlight: (value) => {
+          st.selectedId = Number(value);
+        },
+        onValueChange: (value) => {
+          st.dialog = "details";
+          st.dialogJobId = Number(value);
+        },
+      },
+      (root) => {
+        tableNavigate = root.api.navigate;
+        tableHighlight = root.api.highlight;
+        Table.Content(root, {
+          x: tableRect.x + 1,
+          y: tableRect.y,
+          columns: Math.max(0, tableRect.columns - 1),
+          rows: tableRect.rows,
+        });
+      },
+    );
+    if (rows.length === 0) {
+      text(frame, tableRect.x + 2, tableRect.y + 1, "No jobs match.", muted, tableRect);
+    }
+
+    // The details pane on wide screens: the same body the details dialog shows.
+    if (detailRect !== null && sel !== null) {
+      const inner = { x: detailRect.x + 1, y: detailRect.y, columns: detailRect.columns - 2, rows: detailRect.rows };
+      text(frame, inner.x, inner.y, "Details", frame.theme.heading, inner);
+      const lines = detailsLines(sel, db, inner.columns);
+      for (let i = 0; i < lines.length && inner.y + 1 + i < inner.y + inner.rows; i++) {
+        const line = lines[i] ?? "";
+        if (line !== "") {
+          text(frame, inner.x, inner.y + 1 + i, line, muted, inner);
+        }
+      }
+    }
+
+    // Footer: the drawn keybinding help on the left, the status on the right.
+    const f = { x: footer.x + 1, y: footer.y, columns: footer.columns - 2, rows: 1 };
+    const status = st.status;
+    const helpWidth = status === "" ? f.columns : Math.max(0, f.columns - status.length - 2);
+    drawHelp(frame, { x: f.x, y: f.y, columns: helpWidth, rows: 1 }, keymap.help());
+    if (status !== "") {
+      text(frame, f.x + f.columns - status.length, f.y, status, frame.theme.primary, f);
+    }
+
+    drawDialogs(frame);
+  }
+
+  function drawDialogs(frame: Frame): void {
+    const muted = frame.theme.muted;
+
+    const confirmJob = st.dialog === "confirm" ? dialogJob() : null;
+    Dialog.Root(
+      frame,
+      {
+        id: "confirm",
+        open: st.dialog === "confirm" && confirmJob !== null,
+        title: st.confirmAction === "retry" ? " Retry job " : " Cancel job ",
+        onOpenChange: (open) => {
+          if (!open) {
+            st.dialog = null;
+            st.confirmAction = null;
+            st.dialogJobId = null;
+          }
+        },
+        keys: (key) => {
+          if (key.name === "char" && !key.ctrl && !key.alt) {
+            if (key.text === "y") {
+              runConfirm();
+              return true;
+            }
+            if (key.text === "n") {
+              st.dialog = null;
+              st.confirmAction = null;
+              st.dialogJobId = null;
+              return true;
+            }
+          }
+          return false;
+        },
+      },
+      (root) =>
+        Dialog.Content(root, center(frame.rect, Math.min(44, frame.rect.columns - 2), 8), (content) => {
+          const { x, y, columns } = content.rect;
+          const inside = { x: x + 1, y: y + 1, columns: columns - 2, rows: content.rect.rows - 2 };
+          if (confirmJob === null) {
+            return;
+          }
+          const verb = st.confirmAction === "retry" ? "Retry" : "Cancel";
+          text(
+            frame,
+            inside.x,
+            inside.y,
+            `${verb} job ${confirmJob.id} (${confirmJob.status})?`,
+            0,
+            inside,
+          );
+          const by = inside.y + 2;
+          Button.Root(
+            frame,
+            {
+              id: "confirm-yes",
+              label: verb,
+              onPress: () => runConfirm(),
+            },
+            (b) => Button.Content(b, { x: inside.x, y: by, columns: verb.length + 4, rows: 1 }),
+          );
+          const keepLabel = "Keep";
+          Button.Root(
+            frame,
+            {
+              id: "confirm-no",
+              label: keepLabel,
+              autoFocus: true,
+              onPress: () => {
+                st.dialog = null;
+                st.confirmAction = null;
+                st.dialogJobId = null;
+              },
+            },
+            (b) => Button.Content(b, { x: inside.x + verb.length + 4 + 2, y: by, columns: keepLabel.length + 4, rows: 1 }),
+          );
+          text(frame, inside.x, inside.y + 4, "y confirms · n or esc keeps", muted, inside);
+        }),
+    );
+
+    const releaseOpen = st.dialog === "release";
+    Dialog.Root(
+      frame,
+      {
+        id: "release",
+        open: releaseOpen,
+        title: " Release event ",
+        onOpenChange: (open) => {
+          if (!open) {
+            st.dialog = null;
+            st.releaseName = "";
+          }
+        },
+      },
+      (root) =>
+        Dialog.Content(root, center(frame.rect, Math.min(46, frame.rect.columns - 2), 8), (content) => {
+          const { x, y, columns } = content.rect;
+          const inside = { x: x + 1, y: y + 1, columns: columns - 2, rows: content.rect.rows - 2 };
+          text(frame, inside.x, inside.y, "Event name:", muted, inside);
+          Input.Root(
+            frame,
+            {
+              id: "release-event",
+              label: "Event name",
+              value: st.releaseName,
+              placeholder: "event to release",
+              autoFocus: true,
+              onValueChange: (value) => {
+                st.releaseName = value;
+              },
+              onSubmit: () => runRelease(),
+            },
+            (part) => Input.Field(part, { x: inside.x, y: inside.y + 1, columns: inside.columns, rows: 1 }),
+          );
+          text(frame, inside.x, inside.y + 3, "enter releases · esc cancels", muted, inside);
+        }),
+    );
+
+    const detailsJob = st.dialog === "details" ? dialogJob() : null;
+    Dialog.Root(
+      frame,
+      {
+        id: "details",
+        open: st.dialog === "details" && detailsJob !== null,
+        title: detailsJob === null ? "" : " Job " + String(detailsJob.id) + " ",
+        onOpenChange: (open) => {
+          if (!open) {
+            st.dialog = null;
+            st.dialogJobId = null;
+          }
+        },
+      },
+      (root) =>
+        Dialog.Content(
+          root,
+          center(frame.rect, Math.min(88, frame.rect.columns - 2), Math.min(26, frame.rect.rows - 2)),
+          (content) => {
+            if (detailsJob === null) {
+              return;
+            }
+            const { x, y, columns, rows } = content.rect;
+            const inside = { x: x + 1, y: y + 1, columns: columns - 2, rows: rows - 2 };
+            const lines = detailsLines(detailsJob, db, inside.columns);
+            for (let i = 0; i < lines.length && i < inside.rows; i++) {
+              const line = lines[i] ?? "";
+              if (line !== "") {
+                text(frame, inside.x, inside.y + i, line, 0, inside);
+              }
+            }
+          },
+        ),
+    );
+  }
+
+  return { state: st, view, keys };
+}
+
+// The live loop: runApp owns the terminal (raw mode, key decoding, repaints,
+// signal restoration). A one-second timer keeps ages and running states
+// honest; every frame re-queries the shared read model.
+export function runTui(db: Database, hooks: TuiHooks): void {
+  let handle: ReturnType<typeof runApp> | null = null;
+  const app = createTuiApp(db, hooks, {
+    quit: () => {
+      handle?.exit(0);
+    },
+  });
+  handle = runApp({
+    view: app.view,
+    keys: app.keys,
+    mouse: true,
+  });
+  const timer = setInterval(() => {
+    handle?.redraw();
+  }, 1000);
+  void handle.done().then(() => clearInterval(timer));
 }

@@ -2,7 +2,7 @@
 
 ## Setup
 
-You need Node.js 24 or newer, pnpm, [scriptc](https://github.com/vercel-labs/scriptc) 0.4.16 and zig 0.14.1. `mise install` installs scriptc and zig from `mise.toml`, and `corepack enable` provides the pnpm version pinned in `package.json`. Newer zig releases removed the `zig cc` driver that scriptc calls, so keep 0.14.1.
+You need Node.js 24 or newer, pnpm, [scriptc](https://github.com/vercel-labs/scriptc) 0.5.2 and zig 0.14.1. `mise install` installs scriptc and zig from `mise.toml`, and `corepack enable` provides the pnpm version pinned in `package.json`. Newer zig releases removed the `zig cc` driver that scriptc calls, so keep 0.14.1.
 
 ```sh
 pnpm install
@@ -30,7 +30,7 @@ pnpm build:bin     # scriptc binaries into dist/ (Linux x64 on Linux, macOS on m
 
 ## Landing and docs site
 
-`docs/` is plain Markdown, and docmd is a pinned dev dependency. `pnpm docs:build` runs `scripts/build-site.mjs`. It copies `marketing/landing.html` to `site/index.html`, builds the docs, `llms.txt` and `llms-full.txt` in `site/docs/`, and adds redirects for the old docs URLs. `pnpm docs:validate` checks the docs' internal links.
+`docs/` is plain Markdown, and docmd is a pinned dev dependency. `pnpm docs:build` runs `scripts/build-site.ts`. It copies `marketing/landing.html` to `site/index.html`, builds the docs, `llms.txt` and `llms-full.txt` in `site/docs/`, and adds redirects for the old docs URLs. `pnpm docs:validate` checks the docs' internal links.
 
 `docs/assets/theme.css` uses the same colours and fonts as the landing, so update both together. The social image, `docs/assets/social.png`, is a 1280×640 screenshot of `marketing/social.html`.
 
@@ -45,7 +45,7 @@ The `docs` workflow builds the site and checks links when the docs, the landing 
 
 ## Real-agent ACP test
 
-The default tests use the stub agent in `fixtures/stub_acp_agent.mjs`. To test with a real agent, set `COORDINATE_ACP_REAL=1` and `COORDINATE_ACP_REAL_AGENT='{"command":...,"args":[...]}'`.
+The default tests use the stub agent in `fixtures/stub_acp_agent.ts`. To test with a real agent, set `COORDINATE_ACP_REAL=1` and `COORDINATE_ACP_REAL_AGENT='{"command":...,"args":[...]}'`.
 
 ## Quality gates
 

@@ -629,6 +629,9 @@ export interface Payload {
   slots?: string[] | null;
   session?: string | null;
   lane?: string | null;
+  agent?: string | null;
+  prompt?: string | null;
+  registry?: string | null;
 }
 
 export function slotKeys(payload: Payload): string[] {
