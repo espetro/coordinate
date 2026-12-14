@@ -195,8 +195,9 @@ jobs:
           mkdir -p build
           cc -O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_FTS5 -c vendor/shim/sqlite_shim.c -o build/sqlite_shim.o
           cc -O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_FTS5 -c vendor/sqlite-amalgamation/sqlite3.c -o build/sqlite3.o
-          ar rcs build/libsqlite3-shim.a build/sqlite_shim.o build/sqlite3.o
-          ranlib build/libsqlite3-shim.a
+          # libtool, not ar: a GNU ar earlier in PATH writes a GNU-format
+          # archive whose "/" symbol member Apple's ld cannot read.
+          libtool -static -o build/libsqlite3-shim.a build/sqlite_shim.o build/sqlite3.o
       - name: Build the darwin-arm64 ELF natively
         run: |
           scriptc build src/main-elf.ts \
