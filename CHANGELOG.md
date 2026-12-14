@@ -2,6 +2,12 @@
 
 All notable changes to coordinate are documented here. This file is generated and maintained by [changesets](https://github.com/changesets/changesets); entries before 0.3.0 were reconstructed retroactively from the release history.
 
+## 0.7.3
+
+### Patch Changes
+
+- a3ee8d1: Fix the release pipeline's darwin-arm64 native smoke job: build the SQLite shim archive with libtool so a GNU ar earlier in PATH cannot produce an archive Apple's linker cannot read.
+
 ## 0.7.2
 
 ### Patch Changes
