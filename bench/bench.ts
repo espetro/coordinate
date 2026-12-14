@@ -6,8 +6,8 @@
 // Differences from the Python harness (kept deliberately):
 //   - drives an arbitrary --bin binary path with isolated --tmp state dirs per scenario
 //     and per repeat, instead of a venv tree;
-//   - the stub ACP agent is fixtures/stub_acp_agent.mjs run by node, wrapped by
-//     bench/acp-client.mjs (the Python stack had acp_client.py + stub_acp_agent.py);
+//   - the stub ACP agent is fixtures/stub_acp_agent.ts run by node, wrapped by
+//     bench/acp-client.ts (the Python stack had acp_client.py + stub_acp_agent.py);
 //   - poll loops are async (await sleep) instead of time.sleep;
 //   - process-group reads use macOS ps (pgid=/rss=/time=) instead of /proc.
 // Everything else preserves metric names and semantics so results stay comparable
@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
-const STUB_AGENT = path.join(ROOT, "fixtures", "stub_acp_agent.mjs");
+const STUB_AGENT = path.join(ROOT, "fixtures", "stub_acp_agent.ts");
 const STAMP = "/usr/bin/perl -MTime::HiRes=time -e 'printf \"%.3f\\n\", time'";
 const NODE = process.execPath;
 

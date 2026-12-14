@@ -179,6 +179,9 @@ importers:
       effect:
         specifier: 4.1.5
         version: 4.1.5(patch_hash=336cff13c3959ff941d02b86759887eb3d7495154f06be0f58df27a6e8966a29)
+      tui:
+        specifier: 0.5.0
+        version: 0.5.0
     devDependencies:
       '@changesets/cli':
         specifier: 3.0.3
@@ -187,14 +190,14 @@ importers:
         specifier: 0.10.1
         version: 0.10.1
       '@scriptc/runtime-darwin-arm64':
-        specifier: 0.4.16
-        version: 0.4.16
+        specifier: 0.5.2
+        version: 0.5.2
       '@scriptc/runtime-darwin-x64':
-        specifier: 0.4.16
-        version: 0.4.16
+        specifier: 0.5.2
+        version: 0.5.2
       '@scriptc/runtime-win32-x64-msvc':
-        specifier: 0.4.16
-        version: 0.4.16
+        specifier: 0.5.2
+        version: 0.5.2
       '@types/node':
         specifier: 24.0.0
         version: 24.0.0
@@ -833,14 +836,14 @@ packages:
     resolution: {integrity: sha512-pOr5+q1fLYKwFN3LAJuGZEnfXDcQ73zqgDHMtGy+K+uIoUqyY+6MeDCWFwfu+4EFuq76I5EPFofoNAI+Bmmq4A==}
     engines: {node: '>=22.13'}
 
-  '@scriptc/runtime-darwin-arm64@0.4.16':
-    resolution: {integrity: sha512-NQCegw0wlcNMmyNioxirhIWTaNRGuI7pLd0qrbXcfVkHK5flypDJCmOIsmQkwXkpl9OvLx6A6l7AX1qjDdJoKw==}
+  '@scriptc/runtime-darwin-arm64@0.5.2':
+    resolution: {integrity: sha512-NvfkDbpE+KdNS2MErWlOBjbkYvhJKJQcVliqrIvb5yiLSxuA+7c+iNxWRv9wjHK7L0NpxsmMYCnxAsLoOSVj0Q==}
 
-  '@scriptc/runtime-darwin-x64@0.4.16':
-    resolution: {integrity: sha512-zx7BE4XFD80BA6xDTOI/avx6SIkEImd1jvRtV2PoGqro4jkukgYivejrON8MtSB4Udc8v07YszXXwh8jLhNGyw==}
+  '@scriptc/runtime-darwin-x64@0.5.2':
+    resolution: {integrity: sha512-FtVKlxH916G3/uc6ok49C7QMQMfapfmuUedv9pVYCmEOU1fFnTgWWVAPbnMp2XpO9gHQoPc/0tBYYuDvYJhEHw==}
 
-  '@scriptc/runtime-win32-x64-msvc@0.4.16':
-    resolution: {integrity: sha512-hrRR+o6139wN4hc+a1MZJIl3BbF5Iau4R75rbsaoc9He7BZGVmbndtcCzE04rjXS1aVJPEqQYoU0NTcOxAJE/g==}
+  '@scriptc/runtime-win32-x64-msvc@0.5.2':
+    resolution: {integrity: sha512-hd4w7/gQGf84aY9LS5AvAxB0ZcLyIXmGmlorFJRwRl0/zEXqTVSmr24mEnp09DAPvoRo+DWt7SvEoMksXOQ+lw==}
 
   '@types/node@24.0.0':
     resolution: {integrity: sha512-yZQa2zm87aRVcqDyH5+4Hv9KYgSdgwX1rFnGvpbzMaC7YAljmhBET93TPiTd3ObwTL+gSpIzPKg5BqVxdCvxKg==}
@@ -1177,6 +1180,16 @@ packages:
   tinypool@2.2.0:
     resolution: {integrity: sha512-jBrmx4lYmaC9k/mgPbylxs7kBUxHtD8256up+HjLaDFfXScKJQyil+SWXSvhAtT7XHo+yTVlpB81PGmHP8oLSQ==}
     engines: {node: ^20.0.0 || >=22.0.0}
+
+  tui@0.5.0:
+    resolution: {integrity: sha512-3A/jxUEk+r4qx7UKhgHSYWXLvDACJ0f2jcYzNLKBwgjiF7wPoWPK/hc3x77nGobVxrG9iOIfjNHg9wdzQsJMsQ==}
+    engines: {node: '>=24'}
+    hasBin: true
+    peerDependencies:
+      scriptc: '>=0.5.1 <0.6.0'
+    peerDependenciesMeta:
+      scriptc:
+        optional: true
 
   typescript@7.0.2:
     resolution: {integrity: sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==}
@@ -1696,11 +1709,11 @@ snapshots:
 
   '@pnpm/deps.graph-sequencer@1100.0.1': {}
 
-  '@scriptc/runtime-darwin-arm64@0.4.16': {}
+  '@scriptc/runtime-darwin-arm64@0.5.2': {}
 
-  '@scriptc/runtime-darwin-x64@0.4.16': {}
+  '@scriptc/runtime-darwin-x64@0.5.2': {}
 
-  '@scriptc/runtime-win32-x64-msvc@0.4.16': {}
+  '@scriptc/runtime-win32-x64-msvc@0.5.2': {}
 
   '@types/node@24.0.0':
     dependencies:
@@ -1976,6 +1989,8 @@ snapshots:
       picomatch: 4.0.7
 
   tinypool@2.2.0: {}
+
+  tui@0.5.0: {}
 
   typescript@7.0.2:
     optionalDependencies:

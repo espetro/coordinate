@@ -2,6 +2,12 @@
 
 All notable changes to coordinate are documented here. This file is generated and maintained by [changesets](https://github.com/changesets/changesets); entries before 0.3.0 were reconstructed retroactively from the release history.
 
+## 0.7.2
+
+### Patch Changes
+
+- df4fabe: Modernize the toolchain and TUI: all JavaScript migrated to TypeScript, scriptc bumped to 0.5.2, and the terminal UI rewritten on `tui` with a filter field, mouse support, dialogs and drawn keybinding help.
+
 ## 0.7.1
 
 ### Patch Changes

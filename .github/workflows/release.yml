@@ -8,10 +8,10 @@ permissions:
   contents: write
 
 env:
-  SCRIPTC_VERSION: "0.4.16"
+  SCRIPTC_VERSION: "0.5.2"
 
 jobs:
-  # Defense in depth against the client-side gate in scripts/release-tag.mjs:
+  # Defense in depth against the client-side gate in scripts/release-tag.ts:
   # the tag must resolve on main before anything is built. Precedent: brioso's
   # deploy-pyinfra.yml "Require sha on the env branch" step. Failing fast here
   # avoids paying for the 30-minute cross-compile of a tag we will not release.
@@ -77,6 +77,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           sed -i -E "s/^export const CLI_VERSION = .*$/export const CLI_VERSION = \"$VERSION\";/" src/version.ts
           grep "CLI_VERSION" src/version.ts
+
 
       - name: Build Linux binaries
         run: |
@@ -184,8 +185,8 @@ jobs:
           node-version: 24
       - name: Install pnpm
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
-      - name: Install scriptc 0.4.16
-        run: npm install -g scriptc@0.4.16
+      - name: Install scriptc 0.5.2
+        run: npm install -g scriptc@0.5.2
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build the SQLite static archive for the ELF link
