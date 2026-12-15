@@ -714,8 +714,11 @@ export function createTuiApp(db: Database, hooks: TuiHooks, opts: TuiAppOptions 
 
 // The live loop: runApp owns the terminal (raw mode, key decoding, repaints,
 // signal restoration). A one-second timer keeps ages and running states
-// honest; every frame re-queries the shared read model.
-export function runTui(db: Database, hooks: TuiHooks): void {
+// honest; every frame re-queries the shared read model. The caller must await
+// the returned promise: main() exits the process as soon as the handler
+// resolves, so returning before done() settles would kill the app after its
+// first frame.
+export async function runTui(db: Database, hooks: TuiHooks): Promise<number> {
   let handle: ReturnType<typeof runApp> | null = null;
   const app = createTuiApp(db, hooks, {
     quit: () => {
@@ -730,5 +733,9 @@ export function runTui(db: Database, hooks: TuiHooks): void {
   const timer = setInterval(() => {
     handle?.redraw();
   }, 1000);
-  void handle.done().then(() => clearInterval(timer));
+  try {
+    return await handle.done();
+  } finally {
+    clearInterval(timer);
+  }
 }
