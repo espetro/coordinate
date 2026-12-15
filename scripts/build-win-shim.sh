@@ -22,5 +22,5 @@ EOF
 "$ZIG" cc -target x86_64-windows-gnu $CFLAGS -c "$PKG/vendor/shim/sqlite_shim.c" -o "$PKG/build-win/sqlite_shim.o"
 "$ZIG" cc -target x86_64-windows-gnu $CFLAGS -c "$PKG/vendor/sqlite-amalgamation/sqlite3.c" -o "$PKG/build-win/sqlite3.o"
 "$ZIG" cc -target x86_64-windows-gnu -O2 -c "$PKG/build-win/statbridge.c" -o "$PKG/build-win/statbridge.o"
-(cd "$PKG/build-win" && ar rcs ../build/libsqlite3-shim.a sqlite_shim.o sqlite3.o statbridge.o)
+(cd "$PKG/build-win" && "$ZIG" ar rcs ../build/libsqlite3-shim.a sqlite_shim.o sqlite3.o statbridge.o)
 echo "wrote $PKG/build/libsqlite3-shim.a (COFF x86_64)"

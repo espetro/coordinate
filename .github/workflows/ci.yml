@@ -77,8 +77,8 @@ jobs:
           node-version: 24
       - name: Install pnpm
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
-      - name: Install scriptc 0.4.16
-        run: npm install -g scriptc@0.4.16
+      - name: Install scriptc 0.5.2
+        run: npm install -g scriptc@0.5.2
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build the linux-x64 ELF
@@ -93,7 +93,7 @@ jobs:
   # Ratchet the scriptc static tier: fail when the compiled program loses
   # static coverage or gains new lowering diagnostics in our own code. The
   # baseline is scripts/scriptc-coverage-baseline.json; refresh it with
-  # scripts/scriptc-gate.mjs --update when the change is deliberate.
+  # scripts/scriptc-gate.ts --update when the change is deliberate.
   scriptc-coverage:
     name: scriptc coverage ratchet
     runs-on: ubuntu-24.04
@@ -105,9 +105,9 @@ jobs:
           node-version: 24
       - name: Install pnpm
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
-      - name: Install scriptc 0.4.16
-        run: npm install -g scriptc@0.4.16
+      - name: Install scriptc 0.5.2
+        run: npm install -g scriptc@0.5.2
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Run the coverage gate
-        run: node scripts/scriptc-gate.mjs
+        run: node scripts/scriptc-gate.ts
