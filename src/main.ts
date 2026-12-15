@@ -733,7 +733,9 @@ async function cmdTui(db: Database): Promise<void> {
     }
     throw e;
   }
-  runTui(db, hooks);
+  // runTui resolves only when the app exits; its code (0 on quit, 130 on an
+  // unhandled Ctrl+C) is the process's exit code.
+  process.exit(await runTui(db, hooks));
 }
 
 async function cmdAudit(db: Database, asJson: boolean, driftOnly: boolean): Promise<void> {
