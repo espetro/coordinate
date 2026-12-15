@@ -1,20 +1,25 @@
 #!/bin/sh
 # Install a coordinate release binary into ~/.local/bin (or --prefix).
-# Usage: install.sh [--prefix DIR] [--version vX.Y.Z]
+# Usage: install.sh [--prefix DIR] [--version vX.Y.Z] [--no-scripts]
 # Requires: sh, curl (or wget), sha256sum (or shasum). No other dependencies.
+# Also installs the helper scripts (seat, seat-install, guard, guard-install)
+# from the same tag unless --no-scripts is given.
 set -eu
 
 REPO="espetro/coordinate"
 PREFIX="${COORDINATE_PREFIX:-$HOME/.local/bin}"
 VERSION=""
 BASE_URL="${COORDINATE_DOWNLOAD_URL:-https://github.com/$REPO/releases/download}"
+RAW_URL="${COORDINATE_RAW_URL:-https://raw.githubusercontent.com/$REPO}"
+SCRIPTS="coordinate-seat coordinate-seat-install coordinate-guard coordinate-guard-install"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) PREFIX="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --no-scripts) SCRIPTS=""; shift ;;
     -h|--help)
-      echo "usage: install.sh [--prefix DIR] [--version vX.Y.Z]"
+      echo "usage: install.sh [--prefix DIR] [--version vX.Y.Z] [--no-scripts]"
       exit 0 ;;
     *) echo "install.sh: unknown option: $1" >&2; exit 2 ;;
   esac
@@ -88,6 +93,22 @@ cp "$TMP/$NAME" "$PREFIX/.coordinate.staged.$$"
 chmod 0755 "$PREFIX/.coordinate.staged.$$"
 mv -f "$PREFIX/.coordinate.staged.$$" "$PREFIX/coordinate"
 echo "installed: $PREFIX/coordinate"
+
+# Helper scripts ship from the same tag via raw.githubusercontent.com. They
+# are best-effort: the binary stands alone, scripts only add the seat wrapper
+# and guard hook installers.
+if [ -n "$SCRIPTS" ]; then
+  for s in $SCRIPTS; do
+    if fetch "$RAW_URL/$VERSION/scripts/$s" "$TMP/$s" 2>/dev/null && [ -s "$TMP/$s" ]; then
+      cp "$TMP/$s" "$PREFIX/.coordinate-script.staged.$$"
+      chmod 0755 "$PREFIX/.coordinate-script.staged.$$"
+      mv -f "$PREFIX/.coordinate-script.staged.$$" "$PREFIX/$s"
+      echo "installed: $PREFIX/$s"
+    else
+      echo "install.sh: warning: could not fetch $s (helper scripts optional; retry with --version or fetch from the repo)" >&2
+    fi
+  done
+fi
 
 "$PREFIX/coordinate" --help >/dev/null
 echo "coordinate --help: ok (run '$PREFIX/coordinate stats' to use)"

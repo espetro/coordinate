@@ -15,9 +15,10 @@ import { Database } from "@cutils/sqlite";
 import * as q from "./queue.ts";
 import type { AcpHandle } from "./acp.ts";
 import { acpPayloadOf, startAcpJob } from "./acp.ts";
-import { ConfigError, slotLimit, validateConfig } from "./config.ts";
+import { ConfigError, observabilityFull, slotLimit, validateConfig } from "./config.ts";
 import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
 import * as up from "./upgrade.ts";
+import { classify, driftRows, listProcs } from "./audit.ts";
 // Effect v4 for the daemon's async machinery: the claim loop, the backoff
 // sleep, the stop contract and the singleton-takeover probe. Deep module paths
 // keep the static build small (each Effect module compiles on its own) and the
@@ -374,6 +375,11 @@ export async function run(): Promise<void> {
   let delay = BACKOFF_MIN;
   let lastHb = 0.0;
   let lastReap = 0.0;
+  let lastAudit = 0.0;
+  // The pids the last audit saw as drift, so the tick only emits an event when
+  // the set changes. A session that stays unseated is reported once, not on
+  // every tick (event noise is how a drift signal gets ignored).
+  let auditDrift = new Set<number>();
   // Implicit upgrade surface: when this daemon runs a compiled coordinate
   // binary (not the node shim), watch the binary file itself. A package
   // manager swap (mise/brew/install.sh) changes the inode or contents; once
@@ -534,6 +540,37 @@ export async function run(): Promise<void> {
         q.maintainLeases(db, []);
       }
       lastReap = now;
+    }
+
+    // Observability tick (seats-audit-design.md section 5): under
+    // observability=full, run the audit every lease TTL and emit a
+    // session_drift event when the drift set changes. Report-only: the audit
+    // never signals a process. In queue-only mode the daemon does not audit.
+    if (observabilityFull() && now - lastAudit >= q.LEASE_S) {
+      try {
+        const groups = q.jobProcessGroups(db);
+        const rows = classify({
+          procs: listProcs(),
+          leaseOwners: q.listLeases(db).map((l) => ({ owner: l.owner_id, key: l.key })),
+          runningJobs: groups.running,
+          parkedJobs: groups.parked,
+          nowPid: process.pid,
+        });
+        const drift = driftRows(rows);
+        const next = new Set<number>(drift.map((r) => r.pid));
+        const changed = next.size !== auditDrift.size || [...next].some((pid) => !auditDrift.has(pid));
+        if (changed) {
+          q.emit(db, null, "session_drift", {
+            unseated: drift.map((r) => ({ pid: r.pid, cls: r.cls, argv0: r.argv0, detail: r.detail })),
+            totals: rows.length,
+          });
+          auditDrift = next;
+        }
+        lastAudit = now;
+      } catch (e) {
+        // A failed audit must never take the claim loop down; the next tick retries.
+        process.stderr.write("coordinate: audit tick failed: " + (e instanceof Error ? e.message : String(e)) + "\n");
+      }
     }
 
     // Singleton heartbeat: refresh the daemon row every tick so doctor can

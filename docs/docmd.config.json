@@ -1,9 +1,35 @@
 {
   "title": "coordinate",
-  "url": "https://coordinated.pages.dev",
+  "url": "https://coordinated.pages.dev/docs",
   "src": ".",
-  "out": "../site",
+  "out": "../site/docs",
   "exclude": ["README.md"],
+  "favicon": "assets/favicon.svg",
+  "logo": {
+    "light": "assets/mark.svg",
+    "dark": "assets/mark.svg",
+    "alt": "coordinate home",
+    "href": "https://coordinated.pages.dev/",
+    "height": "26px"
+  },
+  "theme": {
+    "appearance": "light",
+    "customCss": ["assets/theme.css"]
+  },
+  "layout": {
+    "optionsMenu": { "components": { "themeSwitch": false } }
+  },
+  "markdown": { "typographer": false, "headingIds": "github" },
+  "navigation": [
+    { "title": "Overview", "path": "/" },
+    { "title": "Getting started", "path": "/getting-started" },
+    { "title": "Coding agents", "path": "/agents" },
+    { "title": "Concepts", "path": "/concepts" },
+    { "title": "Command reference", "path": "/cli" },
+    { "title": "Machine output", "path": "/machine-schema" },
+    { "title": "Benchmarks", "path": "/benchmarks" },
+    { "title": "GitHub", "path": "https://github.com/espetro/coordinate", "external": true }
+  ],
   "plugins": {
     "ai": false
   }

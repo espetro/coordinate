@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Native smoke battery: run the compiled ELF through the verb paths that the
+# Node test suite cannot reach. The 0.7.0 daemon died here (an absent optional
+# positional arrives as null and the native type claim rejects it), so every
+# optional-arg verb and the daemon start path are exercised on purpose.
+# Usage: scripts/native-smoke.sh <binary>
+set -euo pipefail
+
+BIN="${1:?usage: native-smoke.sh <binary>}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+export COORDINATE_DB="$TMP/queue.db"
+export COORDINATE_CONFIG="$TMP/config.toml"
+export COORDINATE_MACHINE="smoke"
+export XDG_STATE_HOME="$TMP/state"
+export XDG_CONFIG_HOME="$TMP/conf"
+: > "$COORDINATE_CONFIG"
+
+step() { printf 'smoke: %s\n' "$1"; }
+
+# Every verb answers --help without touching the DB.
+for verb in enqueue status jobs wait-on release cancel run lease send inbox agent logs why health stats cap events forward dead audit tui doctor daemon service; do
+  step "$verb --help"
+  "$BIN" "$verb" --help >/dev/null
+done
+
+step "root --help"
+"$BIN" --help >/dev/null
+
+step "no args exits 1"
+if "$BIN" >/dev/null 2>&1; then
+  echo "smoke: no-args must exit 1" >&2
+  exit 1
+fi
+
+step "unknown verb exits 1 with a suggestion"
+if "$BIN" statu >/dev/null 2>&1; then
+  echo "smoke: unknown verb must exit 1" >&2
+  exit 1
+fi
+
+step "enqueue -> status round trip"
+JID="$("$BIN" enqueue --cwd "$TMP" -- true)"
+"$BIN" status "$JID" | grep -q '"status": "queued"'
+
+step "enqueue without -- captures a dash-leading command"
+"$BIN" enqueue --cwd "$TMP" ls -la >/dev/null
+
+step "status with no id lists rows (optional id arg)"
+"$BIN" status >/dev/null
+
+step "jobs --json lists rows"
+"$BIN" jobs --json >/dev/null
+
+step "events with no filter and with --job 0 (numeric option)"
+"$BIN" events >/dev/null
+"$BIN" events --job 0 >/dev/null
+
+step "lease acquire/release (required positional)"
+GRANT="$("$BIN" lease acquire tool:smoke --cost 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["grant_id"])')"
+"$BIN" lease release "$GRANT" >/dev/null
+
+step "lease list/waits (group verbs, no positionals)"
+"$BIN" lease list >/dev/null
+"$BIN" lease waits >/dev/null
+
+step "cap show/set (group verbs with options)"
+"$BIN" cap show >/dev/null
+"$BIN" cap set --machine-cap 8 >/dev/null
+
+step "dead retry --all (optional id + bool)"
+"$BIN" dead retry --all >/dev/null
+
+step "agent register/heartbeat/unregister (group verbs)"
+"$BIN" agent register smoke-agent >/dev/null
+"$BIN" agent heartbeat smoke-agent >/dev/null
+"$BIN" agent unregister smoke-agent >/dev/null
+
+step "inbox with no owner fails cleanly (optional positional)"
+if "$BIN" inbox >/dev/null 2>&1; then
+  echo "smoke: inbox with no owner must exit non-zero" >&2
+  exit 1
+fi
+"$BIN" inbox "agent:smoke-agent" >/dev/null 2>&1 || true
+
+step "daemon starts and stays up (the 0.7.0 failure)"
+"$BIN" daemon &
+DAEMON_PID=$!
+sleep 3
+if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+  echo "smoke: daemon exited within 3s of start" >&2
+  wait "$DAEMON_PID" || true
+  exit 1
+fi
+"$BIN" health | grep -q "daemon up"
+kill "$DAEMON_PID" 2>/dev/null || true
+wait "$DAEMON_PID" 2>/dev/null || true
+
+step "daemon restart hands off"
+"$BIN" daemon >/dev/null 2>&1 &
+DAEMON_PID=$!
+sleep 2
+RESTART_JSON="$("$BIN" daemon restart)"
+NEW_PID="$(printf '%s' "$RESTART_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["newPid"])')"
+sleep 2
+"$BIN" health | grep -q "daemon up"
+# The replacement daemon pid came from the restart record we just parsed.
+kill "$NEW_PID" 2>/dev/null || true
+
+step "daemon --help does not touch the running daemon"
+"$BIN" daemon --help >/dev/null
+
+printf 'smoke: all checks passed\n'

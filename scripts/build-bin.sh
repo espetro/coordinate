@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the scriptc binaries. Needs deps installed (pnpm install) and scriptc 0.4.16 on PATH.
+# Build the scriptc binaries. Needs deps installed (pnpm install) and scriptc 0.5.2 on PATH.
 # usage: build-bin.sh [outdir]
 # Linux binaries build natively; macOS binaries cross-compile with zig
 # (SCRIPTC_TARGET, @scriptc/runtime-darwin-arm64 dev dependency) and are not
@@ -23,9 +23,17 @@ case "$(uname -s)-$(uname -m)" in
     scriptc build src/main-elf.ts $COMMON --static -o "$OUT/coordinate-$VERSION-linux-x64-musl"
     ;;
   Darwin-arm64)
+    # ffi.json names one archive path, so each arch's shim is built and
+    # copied in turn, like the release workflow does on Linux.
+    ./scripts/build-darwin-sqlite.sh arm64
+    cp node_modules/@cutils/sqlite/build-arm64/libsqlite3-shim.a \
+      node_modules/@cutils/sqlite/build/libsqlite3-shim.a
     scriptc build src/main-elf.ts $COMMON -o "$OUT/coordinate-$VERSION-darwin-arm64"
-    scriptc build src/main-elf.ts $COMMON -o "$OUT/coordinate-$VERSION-darwin-x64" &
-    wait
+    ./scripts/build-darwin-sqlite.sh x64
+    cp node_modules/@cutils/sqlite/build-x64/libsqlite3-shim.a \
+      node_modules/@cutils/sqlite/build/libsqlite3-shim.a
+    SCRIPTC_TARGET=x86_64-apple-macosx14.0.0 \
+      scriptc build src/main-elf.ts $COMMON -o "$OUT/coordinate-$VERSION-darwin-x64"
     ;;
   *)
     echo "unsupported build host: $(uname -s)-$(uname -m)" >&2

@@ -19,7 +19,7 @@ sh bench/run-ab.sh /tmp/coord-baseline /tmp/coord-candidate /tmp/ab 3
 It writes `/tmp/ab-baseline-r1.json` … `/tmp/ab-candidate-single.json`. The merger folds those into one results file with per-round values next to the medians:
 
 ```sh
-node bench/merge-ab.mjs --baseline ab-baseline --candidate ab-candidate --out benchmarks/results/results-effect-v0.1.3-macos-arm64.json
+node bench/merge-ab.ts --baseline ab-baseline --candidate ab-candidate --out benchmarks/results/results-effect-v0.1.3-macos-arm64.json
 ```
 
 ## Scenarios
@@ -35,7 +35,7 @@ Not ported: `noise-floor` (a repeat-N wrapper, regenerable from the round files)
 ## Differences from the Python harness
 
 - Drives an arbitrary binary path instead of a venv tree, and isolates the state per scenario.
-- The Python daemon drove the agent through `bench/acp_client.py`; the TypeScript daemon speaks ACP to the agent itself (`src/acp.ts`), so the registry points straight at `fixtures/stub_acp_agent.mjs`.
+- The Python daemon drove the agent through `bench/acp_client.py`; the TypeScript daemon speaks ACP to the agent itself (`src/acp.ts`), so the registry points straight at `fixtures/stub_acp_agent.ts`.
 - `/proc` reads replaced by `ps` (macOS). The pid is verified through `ps -o command=` before any signal, and only pids the harness started are ever signalled.
 - The span markers use the same `perl` timestamp source as the Python harness.
 

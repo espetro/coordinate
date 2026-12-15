@@ -85,7 +85,11 @@ export function doctor(): Report {
       if (missing.length > 0) {
         rows.push(row("db", false, p + " (" + dbSource() + "): opens but is missing table(s): " + missing.join(", ") + " (user_version " + userVersion + ")"));
       } else {
-        rows.push(row("db", true, p + " (" + dbSource() + "): opens, schema tables present (user_version " + userVersion + ")"));
+        // Fractional costs ride INTEGER-affinity columns on pre-existing DBs;
+        // assert the SUM arithmetic still returns a REAL before relying on it.
+        const sumRow = q.qOne(db, "SELECT COALESCE(SUM(cost),0) AS c FROM concurrency_slots", []) as { c: number } | null;
+        const sumOk = sumRow !== null && Number.isFinite(sumRow.c);
+        rows.push(row("db", sumOk, p + " (" + dbSource() + "): opens, schema tables present (user_version " + userVersion + ")" + (sumOk ? "" : ": SUM(cost) broken — cost column is corrupt")));
       }
     } catch (e) {
       rows.push(row("db", false, p + " (" + dbSource() + "): open failed: " + String(e instanceof Error ? e.message : e)));

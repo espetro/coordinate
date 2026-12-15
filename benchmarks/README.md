@@ -21,4 +21,6 @@ Files are named `results-<name>.json`. `legacy-python/` holds the older Python b
 
 ## Reproducing
 
-The harness that produced these files was written in Python and is on `legacy/python` (`bench/bench.py`). It drives any build through its command line with `--cli <path to binary>`, which is how the TypeScript numbers were produced. Porting it is open work, and until then there is no automated performance gate in CI. The method is in `.agents/docs/ts-port-spike.md` and `.agents/docs/park-wake.md`.
+The files above came from the original Python harness on `legacy/python` (`bench/bench.py`), which drives any build through its command line with `--cli <path to binary>`. That is how the TypeScript numbers in the table were produced. `bench/bench.ts` is its TypeScript port and covers the quick scenarios; the parked-job, wake latency and time cap sets are not ported (see `bench/README.md`, which also lists the newer result files). CI does not run either one, so there is no automated performance gate. The method is in `.agents/docs/ts-port-spike.md` and `.agents/docs/park-wake.md`.
+
+`real-agents/` runs the same kind of scenarios against real ACP agents.

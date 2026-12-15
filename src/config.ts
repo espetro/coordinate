@@ -5,7 +5,7 @@
 // unreadable or invalid fails with the file and line, never a silent fallback.
 
 import * as fs from "node:fs";
-import { configPath } from "./env.ts";
+import { configPath, env } from "./env.ts";
 
 export class ConfigError extends Error {
   public file: string;
@@ -444,7 +444,13 @@ export function slotsConfig(): Record<string, number> {
   }
   const slots = section(cf, "slots");
   for (const key of Object.keys(slots)) {
-    out[key] = nonNegInt(cf, "slots." + key, slots[key]);
+    // Slot limits share the cost rule: positive multiples of 0.25, so a limit
+    // can be fractional and still pack exactly against fractional lease costs.
+    const v = slots[key];
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || Math.round(v * 4) !== v * 4) {
+      throw new ConfigError(cf.file, lineOf(cf, "slots." + key), "slots." + key + " must be a positive multiple of 0.25, got " + JSON.stringify(v));
+    }
+    out[key] = v;
   }
   return out;
 }
@@ -473,6 +479,61 @@ export function slotLimit(key: string): number {
     }
   }
   return 1;
+}
+
+// [lanes] from config.toml: per-class subcaps of the machine budget, keyed by
+// the lane name a job or seat claims (e.g. "batch = 4" lets deterministic
+// scripts use at most 4 of the machine cap so they cannot starve interactive
+// seats). Values are costs, so they follow the same 0.25 granularity rule as
+// lease costs. An empty table means no lane limits: every claim uses the full
+// machine budget.
+export function lanesConfig(): Record<string, number> {
+  const out: Record<string, number> = {};
+  const cf = readConfig();
+  if (cf === null) {
+    return out;
+  }
+  const lanes = section(cf, "lanes");
+  for (const key of Object.keys(lanes)) {
+    out[key] = laneCost(cf, "lanes." + key, lanes[key]);
+  }
+  return out;
+}
+
+function laneCost(cf: ConfigFile, path: string, v: unknown): number {
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+    throw new ConfigError(cf.file, lineOf(cf, path), path + " must be a positive multiple of 0.25");
+  }
+  if (Math.round(v * 4) !== v * 4) {
+    throw new ConfigError(cf.file, lineOf(cf, path), path + " must be a positive multiple of 0.25, got " + JSON.stringify(v));
+  }
+  return v;
+}
+
+// Cost values share one rule everywhere (CLI flags, config, wrappers): finite,
+// positive, a multiple of 0.25. Multiples of 0.25 are exactly representable in
+// binary floating point, so repeated grant/release cycles never drift
+// SUM(cost) and the FIFO head-fit guarantee in drainWaits stays monotonic.
+// The 0.25 grid was chosen over 0.1/0.2 for that exactness, not for readability.
+export function parseCost(raw: string, flag: string): number {
+  const v = Number(raw);
+  if (!Number.isFinite(v) || v <= 0) {
+    throw new CostError(flag, raw, "must be a positive multiple of 0.25");
+  }
+  if (Math.round(v * 4) !== v * 4) {
+    throw new CostError(flag, raw, "must be a positive multiple of 0.25, got " + raw);
+  }
+  return v;
+}
+
+export class CostError extends Error {
+  flag: string;
+  raw: string;
+  constructor(flag: string, raw: string, why: string) {
+    super(flag + ": cost " + JSON.stringify(raw) + " " + why);
+    this.flag = flag;
+    this.raw = raw;
+  }
 }
 
 export interface ToolClassSpec {
@@ -550,6 +611,43 @@ export function parseDurationSecs(text: string): number | null {
   return v;
 }
 
+// [observability] mode from config.toml: "queue-only" (default) records only what
+// coordinate admitted, "full" turns on the process audit and its drift events.
+//
+// The knob is deliberately two-valued. A user who wants coordinate to stay a
+// queue gets queue-only with no daemon tick and no provider integration; a user
+// who wants to see sessions coordinate did not admit gets full.
+export type ObservabilityMode = "queue-only" | "full";
+
+export function observabilityMode(): ObservabilityMode {
+  const cf = readConfig();
+  if (cf === null) {
+    return "queue-only";
+  }
+  const obs = section(cf, "observability");
+  const raw = obs["mode"];
+  if (raw === undefined || raw === null) {
+    return "queue-only";
+  }
+  if (raw !== "queue-only" && raw !== "full") {
+    throw new ConfigError(cf.file, lineOf(cf, "observability.mode"), 'observability.mode must be "queue-only" or "full", got ' + JSON.stringify(raw));
+  }
+  return raw;
+}
+
+// True when the audit tick and the drift events are wanted. The env override
+// exists so a spike can turn full mode on for one run without editing config.
+export function observabilityFull(): boolean {
+  const envMode = env("OBSERVABILITY");
+  if (envMode !== null) {
+    if (envMode !== "queue-only" && envMode !== "full") {
+      throw new Error('COORDINATE_OBSERVABILITY must be "queue-only" or "full", got ' + JSON.stringify(envMode));
+    }
+    return envMode === "full";
+  }
+  return observabilityMode() === "full";
+}
+
 // [defaults] max_runtime from config.toml, so no job is unbounded unless capped at 0.
 export function defaultMaxRuntimeS(): number {
   const cf = readConfig();
@@ -585,9 +683,11 @@ export function validateConfig(): void {
     return;
   }
   slotsConfig();
+  lanesConfig();
   toolClasses();
   defaultMaxRuntimeS();
   agingConfig();
+  observabilityMode();
 }
 
 // [scheduler] aging configuration: priority aging for the claim order.
