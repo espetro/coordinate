@@ -90,13 +90,19 @@ test("tui exits on q inside a pty", { timeout: 15000 }, async () => {
       process.platform === "darwin"
         ? "script -q /dev/null " + shq(wrapper)
         : "script -q -e -c " + shq(wrapper) + " /dev/null";
+    const started = Date.now();
     const p = spawnSync("sh", ["-c", "(sleep 1; printf q) | " + scriptCmd], {
       env: r.env,
       encoding: "utf8",
       timeout: 8000,
     });
+    const elapsed = Date.now() - started;
     assert.equal(p.error, null, "the TUI did not exit after q: " + String(p.error));
     assert.equal(p.status, 0, "pty run failed: " + p.stderr + "\n" + p.stdout);
+    // Regression guard: the TUI must stay alive until q arrives. A handler
+    // that resolves early lets main() exit the process after the first frame,
+    // which also exits 0 — so the status alone cannot tell the two apart.
+    assert.ok(elapsed >= 900, "the TUI exited before q was sent (" + String(elapsed) + "ms)");
   } finally {
     fs.rmSync(r.dir, { recursive: true, force: true });
   }

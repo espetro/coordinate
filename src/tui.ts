@@ -22,6 +22,7 @@ import {
   type Key,
   Input,
   type KeyBinding,
+  type KeyHelpEntry,
   runApp,
   Select,
   split,
@@ -99,7 +100,7 @@ export interface TuiState {
   /** The highlighted job's id; stable across re-sorts and refreshes. */
   selectedId: number | null;
   /** Which dialog is open, if any. */
-  dialog: "details" | "confirm" | "release" | null;
+  dialog: "details" | "confirm" | "release" | "help" | null;
   /** The pending confirm's action while dialog === "confirm". */
   confirmAction: "cancel" | "retry" | null;
   /** The job a confirm/details dialog acts on. */
@@ -138,6 +139,42 @@ export function visibleJobs(s: TuiState, db: Database): JobRecord[] {
 
 function detailsLines(job: JobRecord, db: Database, width: number): string[] {
   return renderDetails(job, db, width).split("\n");
+}
+
+// The help dialog body: the fixed sections plus the configured [tui] hooks,
+// which only exist at runtime so they come from the keymap's help entries.
+function helpLines(entries: readonly KeyHelpEntry[], width: number): string[] {
+  const out: string[] = [];
+  const row = (keys: string, desc: string): void => {
+    const label = keys.padEnd(14);
+    out.push(label + desc.slice(0, Math.max(0, width - label.length)));
+  };
+  out.push("Navigation");
+  row("j / k, arrows", "move the job selection");
+  row("/", "focus the filter");
+  row("enter", "job details");
+  row("f", "cycle the state filter");
+  row("s", "cycle the sort");
+  row("r", "refresh the list");
+  out.push("");
+  out.push("Job actions");
+  row("x", "cancel the selected job (asks first)");
+  row("shift+r", "retry a dead job (asks first)");
+  row("e", "release the selected job's wait");
+  out.push("");
+  out.push("General");
+  row("?", "this help");
+  row("esc", "close a dialog or leave a field");
+  row("q / ctrl+c", "quit");
+  const hooks = entries.filter((e) => e.action.startsWith("hook:"));
+  if (hooks.length > 0) {
+    out.push("");
+    out.push("Hooks");
+    for (const h of hooks) {
+      row(h.keys.join(" / "), h.description);
+    }
+  }
+  return out;
 }
 
 // The details body: decoded metadata, the computed why, recent events and the
@@ -281,6 +318,9 @@ export function createTuiApp(db: Database, hooks: TuiHooks, opts: TuiAppOptions 
     { keys: "enter", action: "details", description: "details", when: hasJob },
     { keys: "r", action: "refresh" },
     { keys: "q", action: "quit", description: "quit" },
+    // Declared last: the footer truncates at the right edge, and quit must
+    // stay visible; the help dialog advertises itself once opened.
+    { keys: "?", action: "help", description: "help" },
     { keys: "escape", action: "blur" },
     ...Object.keys(hooks)
       .toSorted()
@@ -336,6 +376,11 @@ export function createTuiApp(db: Database, hooks: TuiHooks, opts: TuiAppOptions 
         return true;
       case "refresh":
         st.status = "refreshed";
+        return true;
+      case "help":
+        if (st.dialog === null) {
+          st.dialog = "help";
+        }
         return true;
       case "details": {
         const job = selected();
@@ -707,6 +752,44 @@ export function createTuiApp(db: Database, hooks: TuiHooks, opts: TuiAppOptions 
           },
         ),
     );
+
+    Dialog.Root(
+      frame,
+      {
+        id: "help",
+        open: st.dialog === "help",
+        title: " Help ",
+        onOpenChange: (open) => {
+          if (!open) {
+            st.dialog = null;
+          }
+        },
+        keys: (key) => {
+          if (key.name === "char" && !key.ctrl && !key.alt && (key.text === "?" || key.text === "enter")) {
+            st.dialog = null;
+            return true;
+          }
+          return false;
+        },
+      },
+      (root) =>
+        Dialog.Content(
+          root,
+          center(frame.rect, Math.min(52, frame.rect.columns - 2), Math.min(24, frame.rect.rows - 2)),
+          (content) => {
+            const { x, y, columns, rows } = content.rect;
+            const inside = { x: x + 1, y: y + 1, columns: columns - 2, rows: rows - 2 };
+            const lines = helpLines(keymap.help(), inside.columns);
+            for (let i = 0; i < lines.length && i < inside.rows - 1; i++) {
+              const line = lines[i] ?? "";
+              if (line !== "") {
+                text(frame, inside.x, inside.y + i, line, 0, inside);
+              }
+            }
+            text(frame, inside.x, inside.y + inside.rows - 1, "? or esc closes", muted, inside);
+          },
+        ),
+    );
   }
 
   return { state: st, view, keys };
@@ -714,8 +797,11 @@ export function createTuiApp(db: Database, hooks: TuiHooks, opts: TuiAppOptions 
 
 // The live loop: runApp owns the terminal (raw mode, key decoding, repaints,
 // signal restoration). A one-second timer keeps ages and running states
-// honest; every frame re-queries the shared read model.
-export function runTui(db: Database, hooks: TuiHooks): void {
+// honest; every frame re-queries the shared read model. The caller must await
+// the returned promise: main() exits the process as soon as the handler
+// resolves, so returning before done() settles would kill the app after its
+// first frame.
+export async function runTui(db: Database, hooks: TuiHooks): Promise<number> {
   let handle: ReturnType<typeof runApp> | null = null;
   const app = createTuiApp(db, hooks, {
     quit: () => {
@@ -730,5 +816,9 @@ export function runTui(db: Database, hooks: TuiHooks): void {
   const timer = setInterval(() => {
     handle?.redraw();
   }, 1000);
-  void handle.done().then(() => clearInterval(timer));
+  try {
+    return await handle.done();
+  } finally {
+    clearInterval(timer);
+  }
 }
