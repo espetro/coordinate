@@ -3,9 +3,10 @@
 # Node test suite cannot reach. The 0.7.0 daemon died here (an absent optional
 # positional arrives as null and the native type claim rejects it), so every
 # optional-arg verb and the daemon start path are exercised on purpose.
-# The board verbs are exercised against a real HTTP board fixture, so the
-# compiled binary's node:http transport, JSON parsing, and BoardError
-# handling are verified on the artifact.
+# The provider verbs are exercised against a real HTTP board fixture through
+# the adapter, so the compiled binary's child-process provider transport, the
+# NDJSON protocol, the adapter's SDK calls and the bridge's claim/settle logic
+# are verified on the artifact.
 # Usage: scripts/native-smoke.sh <binary>
 set -euo pipefail
 
@@ -22,7 +23,7 @@ export XDG_CONFIG_HOME="$TMP/conf"
 step() { printf 'smoke: %s\n' "$1"; }
 
 # Every verb answers --help without touching the DB.
-for verb in enqueue status jobs wait-on release cancel run lease send inbox agent logs why health stats cap events forward dead audit tui doctor daemon service board; do
+for verb in enqueue status jobs wait-on release cancel run lease send inbox agent logs why health stats cap events forward dead audit tui doctor daemon service provider; do
   step "$verb --help"
   "$BIN" "$verb" --help >/dev/null
 done
@@ -113,12 +114,13 @@ kill "$NEW_PID" 2>/dev/null || true
 step "daemon --help does not touch the running daemon"
 "$BIN" daemon --help >/dev/null
 
-# --- board verbs against a real HTTP board fixture ---
-# This exercises the compiled binary's node:http transport, JSON parsing,
-# BoardError handling, and epoch/token fencing on the artifact itself.
-# The battery lives in its own script so assay can run it as a scenario too.
+# --- provider verbs against a real HTTP board fixture ---
+# This exercises the compiled binary's child-process provider transport, the
+# NDJSON protocol, the adapter's official SDK calls, and epoch/token fencing on
+# the artifact itself. The battery lives in its own script so assay can run it
+# as a scenario too.
 
-step "board fixture smoke"
+step "provider fixture smoke"
 bash scripts/board-fixture-smoke.sh "$BIN"
 
 printf 'smoke: all checks passed\n'

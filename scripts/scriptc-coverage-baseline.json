@@ -3,7 +3,7 @@
   "compilerVersion": "0.6.1",
   "statementsTotal": 19530,
   "statementsStatic": 19518,
-  "statementsDynamic": 4461,
+  "statementsDynamic": 4476,
   "percentStatic": 99,
   "ourDiagnostics": [
     {
@@ -45,8 +45,8 @@
     {
       "code": "SC6101",
       "file": "src/daemon.ts",
-      "line": 776,
-      "message": "13 functions that likely run often use untyped values, which runs slower than typed code:"
+      "line": 780,
+      "message": "15 functions that likely run often use untyped values, which runs slower than typed code:"
     }
   ]
 }

@@ -1,9 +1,14 @@
 // Minimal Board fixture for native smoke: an HTTP server that speaks the
-// Board HTTP API (claim, complete, fail, renew, release, list, me).
+// Board HTTP API the official SDK uses (discovery, me, tasks list, tasks
+// claim, and the fenced task writes: renew, release, complete, fail).
 //
 // The fixture is small: it holds one channel with one task. The first claim
-// returns it; subsequent claims return null. Settlement mutates state.
-// This is enough to exercise the compiled binary's board client end-to-end.
+// returns it; subsequent claims return null. Settlement mutates state. Every
+// fenced write carries the epoch and token, and a stale one is refused with
+// the 409 claim_lost the SDK reports as a lost claim.
+//
+// This is enough to exercise the compiled binary's provider transport, the
+// adapter's SDK calls, and the bridge's claim/settle logic end to end.
 
 import * as http from "node:http";
 import * as fs from "node:fs";
@@ -23,8 +28,6 @@ interface FixtureTask {
 
 const state = {
   tasks: new Map<string, FixtureTask>(),
-  lastClaim: { taskId: null as string | null, claim: null as { epoch: number; token: string; until: string } | null },
-  claims: new Map<string, { epoch: number; token: string; until: string }>(),
   hits: [] as string[],
 };
 
@@ -56,13 +59,61 @@ function findClaimed(taskId: string): FixtureTask | null {
   return t?.state === "claimed" ? t : null;
 }
 
+// The thread root as the SDK reads it: a message that is a task.
+function messageView(task: FixtureTask): Record<string, unknown> {
+  return {
+    id: task.id,
+    channel: task.channel,
+    text: task.text,
+    re: null,
+    replyTo: null,
+    thread: task.id,
+    labels: task.labels,
+    reactions: {},
+    by: { kind: "user", id: "fixture" },
+    noSync: true,
+    origin: null,
+    from: null,
+    createdAt: new Date().toISOString(),
+    editedAt: null,
+    deleted: false,
+    undelivered: {},
+    attachments: [],
+    version: 1,
+    revision: 0,
+    links: [],
+    author: null,
+    blocks: [],
+    task: {
+      state: task.state,
+      owner: "fixture:fixture",
+      by: "fixture:fixture",
+      for: null,
+      assignedBy: null,
+      needs: [],
+      needsBy: null,
+      epoch: task.epoch,
+      claim: task.token === null ? null : { actor: "fixture:fixture", until: task.claimUntil, token: task.token },
+      blocked: null,
+      result: task.result,
+      reason: task.reason,
+    },
+  };
+}
+
 function parseBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let body = "";
-    req.on("data", (chunk) => { body += chunk; });
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
     req.on("end", () => {
       if (body === "") return resolve(null);
-      try { resolve(JSON.parse(body)); } catch { resolve(body); }
+      try {
+        resolve(JSON.parse(body));
+      } catch {
+        resolve(body);
+      }
     });
     req.on("error", reject);
   });
@@ -92,46 +143,36 @@ const server = http.createServer(async (req, res) => {
   state.hits.push(`${method} ${pathname}`);
 
   try {
-    // GET /me
+    // GET /api/board: the discovery the SDK reads first. It must name its own
+    // URL, or the SDK refuses the board.
+    if (method === "GET" && pathname === "/api/board") {
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      return send(res, 200, { name: "smoke-board", version: "1.0", audience: `http://127.0.0.1:${port}/api/board` });
+    }
+
+    // GET /api/board/me
     if (method === "GET" && pathname === "/api/board/me") {
       return send(res, 200, { actor: "fixture:smoke", principal: "fixture:smoke", kind: "service", handle: "smoke", can: { "*": ["read", "post", "react", "label", "sync", "manage"] } });
     }
 
-    // GET /
-    if (method === "GET" && pathname === "/api/board/") {
-      return send(res, 200, { name: "smoke-board", version: "1.0" });
-    }
-
-    // GET /tasks?channel=...&state=...
+    // GET /tasks?channel=...&state=... : thread summaries, each with its root.
     if (method === "GET" && pathname === "/api/board/tasks") {
       const channel = query.get("channel") || "work/";
       const filter = query.get("state") || "";
       const limit = Number(query.get("limit") || "100");
       const tasks = Array.from(state.tasks.values())
-        .filter(t => t.channel === channel && (filter === "" || t.state === filter))
+        .filter((t) => t.channel === channel && (filter === "" || t.state === filter))
         .slice(0, limit)
-        .map(t => ({
-          id: t.id,
-          channel: t.channel,
-          state: t.state,
-          epoch: t.epoch,
-          owner: null,
-          needs: [],
-          claimUntil: t.claimUntil,
-          result: t.result,
-          reason: t.reason,
-          labels: t.labels,
-          text: t.text,
-        }));
-      return send(res, 200, { tasks });
+        .map((t) => ({ message: messageView(t), replies: 0, last: null }));
+      return send(res, 200, { tasks, cursor: "" });
     }
 
     // POST /tasks/claim
     if (method === "POST" && pathname === "/api/board/tasks/claim") {
-      const body = await parseBody(req) as Record<string, unknown>;
+      const body = (await parseBody(req)) as Record<string, unknown>;
       const channel = (body.channel as string) || "work/";
-      const lease = Number(body.lease as string || "900");
-      const wait = Number(body.wait as string || "0");
+      const lease = Number(body.lease as number || 900);
 
       const ready = findReady(channel);
       if (!ready) return send(res, 200, { task: null });
@@ -140,15 +181,9 @@ const server = http.createServer(async (req, res) => {
       ready.epoch += 1;
       ready.token = genToken();
       ready.claimUntil = new Date(Date.now() + lease * 1000).toISOString();
-      state.claims.set(ready.id, { epoch: ready.epoch, token: ready.token, until: ready.claimUntil });
-      state.lastClaim = { taskId: ready.id, claim: { epoch: ready.epoch, token: ready.token, until: ready.claimUntil } };
 
       return send(res, 200, {
-        task: {
-          id: ready.id, channel: ready.channel, state: ready.state,
-          epoch: ready.epoch, owner: null, needs: [], claimUntil: ready.claimUntil,
-          result: null, reason: null, labels: ready.labels, text: ready.text,
-        },
+        task: messageView(ready),
         claim: { epoch: ready.epoch, token: ready.token, until: ready.claimUntil },
       });
     }
@@ -156,58 +191,56 @@ const server = http.createServer(async (req, res) => {
     // POST /tasks/:id/complete
     if (method === "POST" && pathname.startsWith("/api/board/tasks/") && pathname.endsWith("/complete")) {
       const taskId = pathname.split("/")[4];
-      const body = await parseBody(req) as Record<string, unknown>;
-      const claim = body.claim as { epoch: number; token: string } | undefined;
+      const body = (await parseBody(req)) as Record<string, unknown>;
+      const claim = body as { epoch?: number; token?: string; result?: string };
       const t = findClaimed(taskId);
       if (!t) return sendError(res, 404, "not_found", "task not found");
       if (!claim || t.epoch !== claim.epoch || t.token !== claim.token) {
         return sendError(res, 409, "claim_lost", "claim over");
       }
       t.state = "done";
-      t.result = (body.result as string) || "";
+      t.result = claim.result ?? "";
       t.token = null;
       t.claimUntil = null;
-      return send(res, 200, null);
+      return send(res, 200, { task: messageView(t) });
     }
 
     // POST /tasks/:id/fail
     if (method === "POST" && pathname.startsWith("/api/board/tasks/") && pathname.endsWith("/fail")) {
       const taskId = pathname.split("/")[4];
-      const body = await parseBody(req) as Record<string, unknown>;
-      const claim = body.claim as { epoch: number; token: string } | undefined;
+      const body = (await parseBody(req)) as Record<string, unknown>;
+      const claim = body as { epoch?: number; token?: string; reason?: string };
       const t = findClaimed(taskId);
       if (!t) return sendError(res, 404, "not_found", "task not found");
       if (!claim || t.epoch !== claim.epoch || t.token !== claim.token) {
         return sendError(res, 409, "claim_lost", "claim over");
       }
       t.state = "failed";
-      t.reason = (body.reason as string) || "";
+      t.reason = claim.reason ?? "";
       t.token = null;
       t.claimUntil = null;
-      return send(res, 200, null);
+      return send(res, 200, { task: messageView(t) });
     }
 
     // POST /tasks/:id/renew
     if (method === "POST" && pathname.startsWith("/api/board/tasks/") && pathname.endsWith("/renew")) {
       const taskId = pathname.split("/")[4];
-      const body = await parseBody(req) as Record<string, unknown>;
-      const claim = body.claim as { epoch: number; token: string } | undefined;
-      const lease = Number(body.lease as string || "900");
+      const body = (await parseBody(req)) as Record<string, unknown>;
+      const claim = body as { epoch?: number; token?: string; lease?: number };
       const t = findClaimed(taskId);
       if (!t) return sendError(res, 404, "not_found", "task not found");
       if (!claim || t.epoch !== claim.epoch || t.token !== claim.token) {
         return sendError(res, 409, "claim_lost", "claim over");
       }
-      t.claimUntil = new Date(Date.now() + lease * 1000).toISOString();
-      state.claims.set(taskId, { epoch: t.epoch, token: t.token, until: t.claimUntil });
-      return send(res, 200, { until: t.claimUntil });
+      t.claimUntil = new Date(Date.now() + (claim.lease ?? 900) * 1000).toISOString();
+      return send(res, 200, { task: messageView(t), until: t.claimUntil });
     }
 
     // POST /tasks/:id/release
     if (method === "POST" && pathname.startsWith("/api/board/tasks/") && pathname.endsWith("/release")) {
       const taskId = pathname.split("/")[4];
-      const body = await parseBody(req) as Record<string, unknown>;
-      const claim = body.claim as { epoch: number; token: string } | undefined;
+      const body = (await parseBody(req)) as Record<string, unknown>;
+      const claim = body as { epoch?: number; token?: string };
       const t = findClaimed(taskId);
       if (!t) return sendError(res, 404, "not_found", "task not found");
       if (!claim || t.epoch !== claim.epoch || t.token !== claim.token) {
@@ -217,7 +250,7 @@ const server = http.createServer(async (req, res) => {
       t.epoch += 1;
       t.token = null;
       t.claimUntil = null;
-      return send(res, 200, null);
+      return send(res, 200, { task: messageView(t) });
     }
 
     sendError(res, 404, "not_found", "route not found");
@@ -243,7 +276,10 @@ async function main() {
   }
 
   // Keep alive; the parent process kills us.
-  process.on("SIGTERM", () => { server.close(); process.exit(0); });
+  process.on("SIGTERM", () => {
+    server.close();
+    process.exit(0);
+  });
 }
 
 main();
