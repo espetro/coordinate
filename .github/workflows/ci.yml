@@ -84,6 +84,8 @@ jobs:
         run: npm install -g scriptc@${{ env.SCRIPTC_VERSION }}
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Build the provider adapter
+        run: pnpm --filter coordinate-provider-vercel-board build
       - name: Build the linux-x64 ELF
         run: |
           scriptc build src/main-elf.ts \
