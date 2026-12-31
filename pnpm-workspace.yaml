@@ -1,3 +1,7 @@
+packages:
+  - "."
+  - "packages/*"
+
 # pnpm 12 setting: which dependencies may run their install scripts.
 # koffi loads the SQLite shim in the Node test path. esbuild is a docmd build
 # dependency. docmd's optional Rust engine stays off, it falls back to its JS engine.
