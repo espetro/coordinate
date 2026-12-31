@@ -19,12 +19,15 @@ import { ConfigError, observabilityFull, slotLimit, validateConfig } from "./con
 import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
 import * as up from "./upgrade.ts";
 import { classify, driftRows, listProcs } from "./audit.ts";
+import { BoardClient, resolveBoardConfig } from "./board.ts";
+import { claimOne, settleTask, renewTask, replayOutbox, heldClaims, heldClaimCount, settledProof, sanitizedConfig, renewBeforeS, DEFAULT_BRIDGE } from "./board-bridge.ts";
+import type { BridgeStats } from "./board-bridge.ts";
 // Effect v4 for the daemon's async machinery: the claim loop, the backoff
 // sleep, the stop contract and the singleton-takeover probe. Deep module paths
 // keep the static build small (each Effect module compiles on its own) and the
 // import style is function-style, which is what Effect v4's tree-shaking
 // expects.
-import { gen, runPromise, race, sleep, succeed, sync } from "effect/Effect";
+import { gen, runPromise, race, sleep, succeed, sync, promise } from "effect/Effect";
 import type { Effect } from "effect/Effect";
 import { makeUnsafe as makeDeferredUnsafe, await as awaitDeferred, doneUnsafe as completeDeferred } from "effect/Deferred";
 import { millis as durationMillis } from "effect/Duration";
@@ -438,6 +441,31 @@ export async function run(): Promise<void> {
     }
   };
 
+  // Board bridge state, if a board is configured. Null means no board: the
+  // daemon works exactly as before. The bridge holds the client and the
+  // bridge-level stats; the claim loop below adds board work to the turn.
+  const boardResolution = resolveBoardConfig();
+  const boardClient = boardResolution.config === null ? null : new BoardClient(boardResolution.config, BoardClient.defaultTimeoutMs());
+  const boardCfg = sanitizedConfig({
+    channel: process.env["COORDINATE_BOARD_CHANNEL"] ?? process.env["BOARD_CHANNEL"] ?? DEFAULT_BRIDGE.channel,
+    labels: {},
+    leaseS: Number(process.env["COORDINATE_BOARD_LEASE"] ?? process.env["BOARD_LEASE"] ?? DEFAULT_BRIDGE.leaseS),
+    waitS: Number(process.env["COORDINATE_BOARD_WAIT"] ?? process.env["BOARD_WAIT"] ?? DEFAULT_BRIDGE.waitS),
+    pollS: DEFAULT_BRIDGE.pollS,
+    cwd: null,
+    lane: null,
+  });
+  const boardStats: BridgeStats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null };
+  let lastBoardClaim = 0.0;
+  let lastBoardRenew = 0.0;
+  let lastBoardFlush = 0.0;
+  // The board's work happens on its own fiber, never inside the local claim
+  // loop. A board that is slow or down must never stall local admission: the
+  // local turn has to keep claiming jobs while the board round trip waits.
+  // The fiber is the only writer of the board tables' network-facing state
+  // (claim, renew, settle, replay); the local turn only reads them.
+  let boardBusy = false;
+
   // One turn of the claim loop: reap the timed out, settle the finished jobs,
   // heartbeat the leases, then claim and spawn up to the machine cap.
   const turn = (): boolean => {
@@ -604,37 +632,175 @@ export async function run(): Promise<void> {
     return busy;
   };
 
-  // The claim loop: a turn, then a backoff sleep that a stop signal cuts
-  // short. The sleep is a real timer (issue #5: a setImmediate pump spins one
-  // core at ~100%), so the daemon parks in the kernel while idle and still
-  // delivers SIGTERM/SIGINT between macrotasks.
-  //
-  // A turn can lose a race for the SQLite write lock (another process holds
-  // it, or WAL setup needs an exclusive lock). That is transient, so the turn
-  // is retried on the next tick instead of killing the daemon: an unhandled
-  // SQLITE_BUSY here used to exit the process and lose the queue with it.
-  const program = gen(function* () {
-    while (true) {
-      let busy = false;
-      try {
-        busy = yield* sync(() => turn());
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (/locked|busy/i.test(msg)) {
-          // Transient lock contention: back off a little and try again.
-          process.stderr.write("coordinate: database busy, retrying: " + msg + "\n");
-          delay = Math.max(delay, 0.1);
-        } else {
-          throw e;
-        }
+// One board turn: claim one task, renew due leases, settle finished jobs,
+// flush the outbox. Runs in its own loop, never inside the local claim loop,
+// so a slow or dead board cannot stall local admission. Every network call
+// is awaited here; the local loop only reads the board tables this writes.
+async function boardTick(): Promise<boolean> {
+  if (boardClient === null) {
+    return false;
+  }
+  let busy = false;
+  const now = Date.now() / 1000;
+
+  // 1. Claim one task per turn (rate-limited by pollS), and never hold more
+  //    than the machine can run: a busy device must not hoard board leases.
+  if (now - lastBoardClaim >= boardCfg.pollS && heldClaimCount(db) < q.machineCap(db)) {
+    try {
+      const jid = await claimOne(db, boardClient, boardCfg, boardStats);
+      if (jid !== null) {
+        busy = true;
       }
-      delay = busy ? BACKOFF_MIN : Math.min(delay * 2, BACKOFF_MAX);
-      const signal = yield* race(sleep(durationMillis(delay * 1000)), awaitDeferred(stopSignal));
-      if (signal === "stop") {
-        return;
+    } catch {
+      // A board failure is not the daemon's failure: try again next tick.
+    }
+    lastBoardClaim = now;
+  }
+
+  // 2. Renew board claims for jobs whose lease is due. A queued job holds a
+  //    board lease too, so it is renewed as well: otherwise the board hands
+  //    the task to another agent while this machine still has it queued.
+  if (now - lastBoardRenew >= renewBeforeS(boardCfg)) {
+    for (const held of heldClaims(db)) {
+      let result: "renewed" | "lost" | "unreachable" = "unreachable";
+      try {
+        result = await renewTask(db, boardClient, held.taskId, held.epoch, held.token, boardCfg.leaseS);
+      } catch {
+        result = "unreachable";
+      }
+      if (result === "renewed") {
+        continue;
+      }
+      if (result !== "lost") {
+        // The board is unreachable or the write failed for another reason.
+        // Do NOT stop the work: the board may simply be down. The next tick
+        // tries again.
+        continue;
+      }
+      // The claim is definitively over: the board gave the task away. This
+      // machine can no longer report the work as its own, so it stops.
+      const runningIdx = running.findIndex((r) => r.jid === held.jid);
+      if (runningIdx !== -1) {
+        killGroup(running[runningIdx].proc);
+        running.splice(runningIdx, 1);
+      }
+      const acpIdx = runningAcp.findIndex((r) => r.jid === held.jid);
+      if (acpIdx !== -1) {
+        killGroup(runningAcp[acpIdx].handle.proc);
+        runningAcp.splice(acpIdx, 1);
+      }
+      if (held.status === "running") {
+        q.finalizeTimedOut(db, held.jid, "board claim lost");
+      } else {
+        q.cancel(db, held.jid);
+      }
+      busy = true;
+    }
+    lastBoardRenew = now;
+  }
+
+  // 3. Settle board tasks for jobs that have finished (terminal state).
+  //    A finished job whose board task is still claimed owes the board a
+  //    report. The epoch and token fence the write, so a task the board has
+  //    since given away refuses it and is recorded as claim_lost instead.
+  const finishedWithBoard = q.qAll(
+    db,
+    "SELECT j.id AS jid, j.status AS status, b.task_id AS task_id, b.epoch AS epoch, b.token AS token " +
+      "FROM jobs j JOIN board_tasks b ON b.task_id = json_extract(j.payload, '$.board_task') " +
+      "WHERE j.status IN ('done','failed','dead','timed_out') AND b.state='claimed'",
+    [],
+  ) as { jid: number; status: string; task_id: string; epoch: number; token: string }[];
+  for (const row of finishedWithBoard) {
+    const ok = row.status === "done";
+    const outcome = q.qOne(db, "SELECT outcome FROM jobs WHERE id=?", [row.jid]) as { outcome: string | null } | null;
+    const text = outcome?.outcome ?? (ok ? "completed" : "failed");
+    try {
+      await settleTask(db, boardClient, row.task_id, row.epoch, row.token, ok, text.slice(0, 1000), boardStats);
+    } catch {
+      // The bridge itself never throws, but a bug in it must not kill the loop.
+    }
+    busy = true;
+  }
+
+  // 4. Flush the outbox (replay writes the board could not take).
+  if (now - lastBoardFlush >= 30) {
+    try {
+      const sent = await replayOutbox(db, boardClient, boardStats);
+      if (sent > 0) {
+        busy = true;
+      }
+    } catch {
+      // ignore
+    }
+    lastBoardFlush = now;
+  }
+
+  return busy;
+}
+
+// The board loop: one turn every boardCfg.pollS seconds, independent of the
+// local claim loop. Its lifetime is the daemon's: the stop signal ends it,
+// and a slow board never delays local admission. The stop flag is written by
+// the signal handler, which this loop reads on every turn.
+async function boardLoop(): Promise<void> {
+  while (true) {
+    if (stopping) {
+      break;
+    }
+    try {
+      boardBusy = await boardTick();
+    } catch (e) {
+      // A board error is never fatal to the daemon.
+      process.stderr.write("coordinate: board tick failed: " + (e instanceof Error ? e.message : String(e)) + "\n");
+    }
+    // Sleep in short slices so a stop is noticed within a second even when a
+    // board round trip is in flight.
+    for (let i = 0; i < boardCfg.pollS * 10; i++) {
+      if (stopping) {
+        break;
+      }
+      await new Promise((res) => setTimeout(res, 100));
+    }
+  }
+}
+
+// The claim loop: a turn, then a backoff sleep that a stop signal cuts
+// short. The sleep is a real timer (issue #5: a setImmediate pump spins one
+// core at ~100%), so the daemon parks in the kernel while idle and still
+// delivers SIGTERM/SIGINT between macrotasks.
+//
+// A turn can lose a race for the SQLite write lock (another process holds
+// it, or WAL setup needs an exclusive lock). That is transient, so the turn
+// is retried on the next tick instead of killing the daemon: an unhandled
+// SQLITE_BUSY here used to exit the process and lose the queue with it.
+const program = gen(function* () {
+  // Start the board loop as a detached fiber. It shares the db handle with
+  // the local loop; SQLite serializes the writes. A board that never answers
+  // leaves this loop free to claim local work.
+  if (boardClient !== null) {
+    void boardLoop();
+  }
+  while (true) {
+    let busy = false;
+    try {
+      busy = yield* sync(() => turn());
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/locked|busy/i.test(msg)) {
+        // Transient lock contention: back off a little and try again.
+        process.stderr.write("coordinate: database busy, retrying: " + msg + "\n");
+        delay = Math.max(delay, 0.1);
+      } else {
+        throw e;
       }
     }
-  });
+    delay = busy ? BACKOFF_MIN : Math.min(delay * 2, BACKOFF_MAX);
+    const signal = yield* race(sleep(durationMillis(delay * 1000)), awaitDeferred(stopSignal));
+    if (signal === "stop") {
+      return;
+    }
+  }
+});
 
   await runPromise(program);
   // Shutdown path: the loop has drained, running children are detached, so

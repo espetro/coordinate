@@ -16,6 +16,8 @@ import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, fmtCost, ty
 import { renderJobsTable } from "./format-table.ts";
 import { ConfigError, defaultMaxRuntimeS, observabilityMode, parseCost, parseDurationSecs, slotLimit, validateConfig as cfgValidate } from "./config.ts";
 import { CLI_VERSION } from "./version.ts";
+import { BoardClient, resolveBoardConfig } from "./board.ts";
+import { claimOne, replayOutbox, DEFAULT_BRIDGE } from "./board-bridge.ts";
 
 // The one-line summary on the root screen and the pointer to the docs.
 const ROOT_SUMMARY = "a durable job queue for agents and tools on one machine";
@@ -1137,6 +1139,105 @@ function buildCommands(): Record<string, CommandDef> {
   return cmds;
 }
 
+// --- board verbs ----------------------------------------------------------
+// The board group is coordinate's view of the shared task ledger. It is a
+// thin, honest surface: it shows what the board says, it claims and settles
+// tasks under the bridge's rules, and it says plainly when there is no board
+// configured. Every verb works the same without a board, so the CLI never
+// depends on one.
+
+// The board client, or a plain reason why there is none. The URL comes from
+// COORDINATE_BOARD_URL or BOARD_URL; the token from COORDINATE_BOARD_TOKEN,
+// BOARD_TOKEN, or the token file a local board signed.
+function boardClientOrFail(): BoardClient {
+  const resolved = resolveBoardConfig();
+  if (resolved.config === null) {
+    fail("board: no board url configured (" + (resolved.reason ?? "unset") + "); set COORDINATE_BOARD_URL or BOARD_URL");
+  }
+  return new BoardClient(resolved.config, BoardClient.defaultTimeoutMs());
+}
+
+// The bridge's settings, read from the environment so a shell can point one
+// daemon at one channel without a config file.
+function bridgeConfigFromEnv(): typeof DEFAULT_BRIDGE {
+  const channel = env("BOARD_CHANNEL", DEFAULT_BRIDGE.channel) ?? DEFAULT_BRIDGE.channel;
+  const leaseRaw = env("BOARD_LEASE");
+  const leaseS = leaseRaw === null ? DEFAULT_BRIDGE.leaseS : Number(leaseRaw);
+  const waitRaw = env("BOARD_WAIT");
+  const waitS = waitRaw === null ? DEFAULT_BRIDGE.waitS : Number(waitRaw);
+  return {
+    channel: channel,
+    labels: {},
+    leaseS: Number.isFinite(leaseS) ? leaseS : DEFAULT_BRIDGE.leaseS,
+    waitS: Number.isFinite(waitS) ? waitS : DEFAULT_BRIDGE.waitS,
+    pollS: DEFAULT_BRIDGE.pollS,
+    cwd: null,
+    lane: null,
+  };
+}
+
+// `board claim`: take one ready task and run it here. Prints the job id it
+// became, or nothing when the board had nothing ready.
+async function cmdBoardClaim(db: Database, o: Record<string, unknown>): Promise<void> {
+  const client = boardClientOrFail();
+  const cfg = bridgeConfigFromEnv();
+  const stats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null as string | null };
+  const jid = await claimOne(db, client, cfg, stats);
+  if (jid === null) {
+    if (stats.lastError !== null) {
+      fail("board claim: " + stats.lastError);
+    }
+    process.stdout.write(JSON.stringify({ claimed: false }) + "\n");
+    return;
+  }
+  const taskId = q.qOne(db, "SELECT task_id FROM board_tasks ORDER BY claimed_at DESC LIMIT 1", []) as { task_id: string } | null;
+  process.stdout.write(JSON.stringify({ claimed: true, job: jid, task: taskId === null ? null : taskId.task_id }) + "\n");
+}
+
+// `board flush`: replay the writes the board could not take while it was down.
+async function cmdBoardFlush(db: Database): Promise<void> {
+  const client = boardClientOrFail();
+  const stats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null as string | null };
+  const sent = await replayOutbox(db, client, stats);
+  process.stdout.write(
+    JSON.stringify({ sent: sent, pending: q.countOutbox(db), error: stats.lastError }) + "\n",
+  );
+}
+
+// `board status`: what the board says about itself and what this machine
+// holds of it.
+async function cmdBoardStatus(db: Database, o: Record<string, unknown>): Promise<void> {
+  const resolved = resolveBoardConfig();
+  if (resolved.config === null) {
+    process.stdout.write(JSON.stringify({ configured: false, reason: resolved.reason }) + "\n");
+    return;
+  }
+  const client = new BoardClient(resolved.config, BoardClient.defaultTimeoutMs());
+  const rows = q.listBoardTasks(db, null);
+  const outbox = q.countOutbox(db);
+  const report: Record<string, unknown> = {
+    configured: true,
+    url: resolved.config.url,
+    profile: resolved.config.profile,
+    tasks: rows.map((r) => ({ task: r.task_id, state: r.state, epoch: r.epoch, lease_until: r.lease_until, outcome: r.outcome })),
+    outbox_pending: outbox,
+  };
+  try {
+    report["me"] = await client.whoami();
+  } catch (e) {
+    report["error"] = e instanceof Error ? e.message : String(e);
+  }
+  process.stdout.write(JSON.stringify(report) + "\n");
+}
+
+// `board tasks`: list the tasks this machine has claimed and how they ended.
+function cmdBoardTasks(db: Database, o: Record<string, unknown>): void {
+  const state = optStr(o, "state");
+  for (const r of q.listBoardTasks(db, state)) {
+    process.stdout.write(JSON.stringify({ task: r.task_id, channel: r.channel, state: r.state, epoch: r.epoch, lease_until: r.lease_until, outcome: r.outcome }) + "\n");
+  }
+}
+
 // --- group verbs ----------------------------------------------------------
 // The group verbs (lease, agent, cap, dead, service) keep their own
 // sub-verb parsing: the historical messages are per-sub-verb strings that
@@ -1408,6 +1509,32 @@ function buildGroupCommands(): Record<string, CommandDef> {
           if (ids.length > 0) {
             process.stdout.write(ids.join("\n") + "\n");
           }
+        },
+      }) as unknown as CommandDef,
+    },
+  }) as unknown as CommandDef;
+
+  cmds["board"] = command("the shared task board: claim work here, settle it there", {
+    commands: {
+      status: command("show the board config and this machine's claims", {
+        handler: () => {
+          return cmdBoardStatus(q.connect(), asRecord({}));
+        },
+      }) as unknown as CommandDef,
+      claim: command("claim one ready task and run it as a local job", {
+        handler: () => {
+          return cmdBoardClaim(q.connect(), asRecord({}));
+        },
+      }) as unknown as CommandDef,
+      flush: command("replay the writes the board could not take", {
+        handler: () => {
+          return cmdBoardFlush(q.connect());
+        },
+      }) as unknown as CommandDef,
+      tasks: command("list the board tasks this machine has claimed", {
+        options: { state: str({ description: "filter by state, e.g. claimed", metavar: "STATE" }) },
+        handler: (o: unknown) => {
+          cmdBoardTasks(q.connect(), asRecord(o));
         },
       }) as unknown as CommandDef,
     },
