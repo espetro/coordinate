@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  SCRIPTC_VERSION: "0.6.1"
+
 jobs:
   test:
     name: ts tests (node ${{ matrix.node }})
@@ -25,8 +28,15 @@ jobs:
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      # The root `node --test` discovers the adapter's tests too, and they spawn
+      # the compiled adapter. Without the build they hang until the job times
+      # out instead of failing: the child dies on startup and every request
+      # waits out its timeout.
+      - name: Build the provider adapter
+        run: pnpm --filter coordinate-provider-vercel-board build
       - name: Test
         run: pnpm test
+        timeout-minutes: 15
 
   lint:
     name: oxlint
@@ -77,10 +87,12 @@ jobs:
           node-version: 24
       - name: Install pnpm
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
-      - name: Install scriptc 0.5.2
-        run: npm install -g scriptc@0.5.2
+      - name: Install scriptc ${{ env.SCRIPTC_VERSION }}
+        run: npm install -g scriptc@${{ env.SCRIPTC_VERSION }}
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Build the provider adapter
+        run: pnpm --filter coordinate-provider-vercel-board build
       - name: Build the linux-x64 ELF
         run: |
           scriptc build src/main-elf.ts \
@@ -105,8 +117,8 @@ jobs:
           node-version: 24
       - name: Install pnpm
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
-      - name: Install scriptc 0.5.2
-        run: npm install -g scriptc@0.5.2
+      - name: Install scriptc ${{ env.SCRIPTC_VERSION }}
+        run: npm install -g scriptc@${{ env.SCRIPTC_VERSION }}
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Run the coverage gate

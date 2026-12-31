@@ -180,6 +180,9 @@ test("schema matches the Python queue.py tables", async () => {
     outcome: ["TEXT", 0, null],
     pgid: ["INTEGER", 0, null],
     pidfile: ["TEXT", 0, null],
+    preemptions: ["INTEGER", 1, "0"],
+    preempt_requested: ["INTEGER", 1, "0"],
+    preempt_reason: ["TEXT", 0, null],
   };
   const cols = db.prepareRaw('SELECT name, type, "notnull" AS nn, dflt_value AS d FROM pragma_table_info(\'jobs\')').all([]) as any[];
   const got = {};

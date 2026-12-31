@@ -16,6 +16,8 @@ import { jobRecord, queryJobs, queryEvents, whyJob, health, jobLogs, fmtCost, ty
 import { renderJobsTable } from "./format-table.ts";
 import { ConfigError, defaultMaxRuntimeS, observabilityMode, parseCost, parseDurationSecs, slotLimit, validateConfig as cfgValidate } from "./config.ts";
 import { CLI_VERSION } from "./version.ts";
+import { ProviderClient, resolveProvider } from "./provider.ts";
+import { claimOne, replayOutbox, DEFAULT_BRIDGE } from "./provider-bridge.ts";
 
 // The one-line summary on the root screen and the pointer to the docs.
 const ROOT_SUMMARY = "a durable job queue for agents and tools on one machine";
@@ -992,6 +994,27 @@ function buildCommands(): Record<string, CommandDef> {
     },
   }) as unknown as CommandDef;
 
+  // Preemption: the operator's view of who could shed work and how to ask for
+  // it. The daemon's own policy (COORDINATE_PREEMPT) does the automatic half;
+  // these verbs are the manual half, for the moment an agent says "tsc is
+  // holding the lock" and the operator wants the slot back.
+  cmds["preempt"] = command("shows which running jobs could be shed, or sheds one", {
+    args: [{ name: "id", description: "running job id to shed", optional: true }],
+    options: {
+      "for": str({ description: "queued job id the slot is wanted for", metavar: "ID" }),
+      priority: str({ description: "raise a queued job's priority instead of shedding", metavar: "N" }),
+      margin: str({ description: "minimum priority difference to shed (default 10)", metavar: "N" }),
+      dry: bool({ description: "show what would happen without signalling anything" }),
+    },
+    handler: (o: unknown, a: unknown[]) => {
+      // An absent optional positional arrives as null on the native path, so
+      // normalize here before the length checks below.
+      const args = (a as (string | null)[]).filter((x): x is string => typeof x === "string" && x !== "");
+      const opts = asRecord(o);
+      return cmdPreempt(q.connect(), args, opts);
+    },
+  }) as unknown as CommandDef;
+
   cmds["health"] = command("prints a fixed queue summary for scripts and panels", {
     options: { json: bool({ description: "one JSON object" }) },
     handler: (o: unknown) => {
@@ -1135,6 +1158,184 @@ function buildCommands(): Record<string, CommandDef> {
   }
 
   return cmds;
+}
+
+// --- provider verbs --------------------------------------------------------
+// The provider group is coordinate's view of an external task provider. It is
+// a thin, honest surface: it shows what the provider holds, it claims and
+// settles tasks under the bridge's rules, and it says plainly when no
+// provider is configured. Every verb works the same without a provider, so the
+// CLI never depends on one.
+//
+// The provider itself is a vendor-neutral child process: coordinate asks it
+// for work over a JSON-line protocol, and the adapter holds the vendor's SDK.
+
+// The provider client, or a plain reason why there is none. The provider comes
+// from COORDINATE_PROVIDER, its command from COORDINATE_PROVIDER_COMMAND and
+// its config from COORDINATE_PROVIDER_CONFIG.
+function providerClientOrFail(): ProviderClient {
+  const resolved = resolveProvider();
+  if (resolved.spec === null) {
+    fail("provider: no provider configured (" + (resolved.reason ?? "unset") + "); set COORDINATE_PROVIDER");
+  }
+  return new ProviderClient(resolved.spec);
+}
+
+// The bridge's settings, read from the environment so a shell can point one
+// daemon at one scope without a config file.
+function bridgeConfigFromEnv(): typeof DEFAULT_BRIDGE {
+  const scope = env("PROVIDER_SCOPE", DEFAULT_BRIDGE.scope) ?? DEFAULT_BRIDGE.scope;
+  const leaseRaw = env("PROVIDER_LEASE");
+  const leaseS = leaseRaw === null ? DEFAULT_BRIDGE.leaseS : Number(leaseRaw);
+  const waitRaw = env("PROVIDER_WAIT");
+  const waitS = waitRaw === null ? DEFAULT_BRIDGE.waitS : Number(waitRaw);
+  return {
+    scope: scope,
+    labels: {},
+    leaseS: Number.isFinite(leaseS) ? leaseS : DEFAULT_BRIDGE.leaseS,
+    waitS: Number.isFinite(waitS) ? waitS : DEFAULT_BRIDGE.waitS,
+    pollS: DEFAULT_BRIDGE.pollS,
+    cwd: null,
+    lane: null,
+  };
+}
+
+// `provider claim`: take one ready task and run it here. Prints the job id it
+// became, or nothing when the provider had nothing ready.
+async function cmdProviderClaim(db: Database, o: Record<string, unknown>): Promise<void> {
+  const client = providerClientOrFail();
+  const cfg = bridgeConfigFromEnv();
+  const stats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null as string | null };
+  const jid = await claimOne(db, client, cfg, stats);
+  if (jid === null) {
+    if (stats.lastError !== null) {
+      fail("provider claim: " + stats.lastError);
+    }
+    process.stdout.write(JSON.stringify({ claimed: false }) + "\n");
+    return;
+  }
+  const taskId = q.qOne(db, "SELECT task_id FROM provider_tasks ORDER BY claimed_at DESC LIMIT 1", []) as { task_id: string } | null;
+  process.stdout.write(JSON.stringify({ claimed: true, job: jid, task: taskId === null ? null : taskId.task_id }) + "\n");
+}
+
+// `provider flush`: replay the writes the provider could not take while it
+// was down.
+async function cmdProviderFlush(db: Database): Promise<void> {
+  const client = providerClientOrFail();
+  const stats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null as string | null };
+  const sent = await replayOutbox(db, client, stats);
+  process.stdout.write(
+    JSON.stringify({ sent: sent, pending: q.countOutbox(db), error: stats.lastError }) + "\n",
+  );
+}
+
+// `provider status`: which provider is configured and what this machine holds
+// of it.
+async function cmdProviderStatus(db: Database, o: Record<string, unknown>): Promise<void> {
+  const resolved = resolveProvider();
+  if (resolved.spec === null) {
+    process.stdout.write(JSON.stringify({ configured: false, reason: resolved.reason }) + "\n");
+    return;
+  }
+  const rows = q.listProviderTasks(db, null);
+  const outbox = q.countOutbox(db);
+  const report: Record<string, unknown> = {
+    configured: true,
+    provider: resolved.spec.id,
+    command: resolved.spec.command,
+    tasks: rows.map((r) => ({ task: r.task_id, state: r.state, epoch: r.epoch, lease_until: r.lease_until, outcome: r.outcome })),
+    outbox_pending: outbox,
+  };
+  const client = new ProviderClient(resolved.spec);
+  try {
+    const listed = await client.list(bridgeConfigFromEnv().scope, "", 20);
+    report["tasks_available"] = listed.length;
+  } catch (e) {
+    report["error"] = e instanceof Error ? e.message : String(e);
+  } finally {
+    await client.close();
+  }
+  process.stdout.write(JSON.stringify(report) + "\n");
+}
+
+// `provider tasks`: list the tasks this machine has claimed and how they
+// ended.
+function cmdProviderTasks(db: Database, o: Record<string, unknown>): void {
+  const state = optStr(o, "state");
+  for (const r of q.listProviderTasks(db, state)) {
+    process.stdout.write(JSON.stringify({ task: r.task_id, scope: r.channel, state: r.state, epoch: r.epoch, lease_until: r.lease_until, outcome: r.outcome }) + "\n");
+  }
+}
+
+// --- preemption verbs ------------------------------------------------------
+// The operator's half of preemption: see who could shed work, and ask for a
+// slot back. The daemon's own policy (COORDINATE_PREEMPT) does the automatic
+// half; these verbs are the manual half, for when an agent says "tsc is
+// holding the lock" and the operator wants the slot back now.
+
+async function cmdPreempt(db: Database, args: string[], opts: Record<string, unknown>): Promise<void> {
+  const { preemptionConfig, preemptCandidates, foreignHolders } = await import("./preemption.ts");
+  const cfg = preemptionConfig();
+  // An absent option arrives as "" (the library's zero value for a value
+  // option), never as undefined. optStr/optNum map "" to null so "not given"
+  // stays distinguishable from "given as 0".
+  const forJid = optNum(opts, "for");
+  const priority = optNum(opts, "priority");
+  const dry = opts["dry"] === true;
+  const margin = optNum(opts, "margin");
+  const cfgOverride = margin === null ? undefined : { margin };
+
+  if (args.length === 0 && forJid === null && priority === null) {
+    // No arguments: show what could be shed, under the current policy.
+    // Override margin if --margin was given; enable for listing even if
+    // the daemon's automatic policy is off, because the operator asked.
+    const candidates = preemptCandidates(db, { ...cfgOverride, enabled: true });
+    const foreigners = foreignHolders(db, { ...cfgOverride, enabled: true });
+    const out = candidates.map((c) => ({ jid: c.jid, kind: c.kind, priority: c.priority, pgid: c.pgid, for_jid: c.forJid, for_priority: c.forPriority, key: c.key, elapsed_s: Math.round(c.elapsedS) }));
+    const foreignOut = foreigners.map((f) => ({ owner: f.ownerId, pid: f.pid, key: f.key, cost: f.cost, acquired_at: f.acquiredAt, elapsed_s: Math.round(f.elapsedS), for_jid: f.forJid, for_priority: f.forPriority }));
+    process.stdout.write(JSON.stringify({ candidates: out, foreign_holders: foreignOut, enabled: cfg.enabled }) + "\n");
+    return;
+  }
+
+  if (priority !== null && args.length === 1) {
+    // Raise a queued job's priority: the demand signal. A queued job with a
+    // higher priority is what makes a preemption candidate appear.
+    const jid = Number(args[0]);
+    const ok = q.setPriority(db, jid, priority);
+    if (!ok) {
+      fail("job " + args[0] + " is not queued or waiting");
+    }
+    process.stdout.write(JSON.stringify({ reprioritized: jid, priority: priority }) + "\n");
+    return;
+  }
+
+  if (args.length === 1) {
+    // Request a running job to be preempted. The daemon will kill its process
+    // group and commit the requeue. The CLI does not kill the group itself,
+    // because the daemon owns the child and killing from a different process
+    // risks a pid-reuse race.
+    const jid = Number(args[0]);
+    const job = q.getJob(db, jid);
+    if (job === null) {
+      fail("no such job: " + args[0]);
+    }
+    if (job.status !== "running") {
+      fail("job " + args[0] + " is not running (status " + job.status + ")");
+    }
+    const reason = forJid === null ? "operator preempt" : "preempted for job " + String(forJid);
+    if (dry) {
+      process.stdout.write(JSON.stringify({ would_preempt: jid, pgid: job.pgid, reason: reason }) + "\n");
+      return;
+    }
+    const ok = q.requestPreempt(db, jid, reason);
+    if (!ok) {
+      fail("job " + args[0] + " could not be preempted (already requested or not running)");
+    }
+    process.stdout.write(JSON.stringify({ preempt_requested: jid, reason: reason, note: "the daemon will stop the process and requeue the job" }) + "\n");
+    return;
+  }
+
+  fail("usage: coordinate preempt [jobId] [--for jobId] [--priority N] [--margin N] [--dry]");
 }
 
 // --- group verbs ----------------------------------------------------------
@@ -1408,6 +1609,32 @@ function buildGroupCommands(): Record<string, CommandDef> {
           if (ids.length > 0) {
             process.stdout.write(ids.join("\n") + "\n");
           }
+        },
+      }) as unknown as CommandDef,
+    },
+  }) as unknown as CommandDef;
+
+  cmds["provider"] = command("an external task provider: claim work here, settle it there", {
+    commands: {
+      status: command("show the provider config and this machine's claims", {
+        handler: () => {
+          return cmdProviderStatus(q.connect(), asRecord({}));
+        },
+      }) as unknown as CommandDef,
+      claim: command("claim one ready task and run it as a local job", {
+        handler: () => {
+          return cmdProviderClaim(q.connect(), asRecord({}));
+        },
+      }) as unknown as CommandDef,
+      flush: command("replay the writes the provider could not take", {
+        handler: () => {
+          return cmdProviderFlush(q.connect());
+        },
+      }) as unknown as CommandDef,
+      tasks: command("list the provider tasks this machine has claimed", {
+        options: { state: str({ description: "filter by state, e.g. claimed", metavar: "STATE" }) },
+        handler: (o: unknown) => {
+          cmdProviderTasks(q.connect(), asRecord(o));
         },
       }) as unknown as CommandDef,
     },

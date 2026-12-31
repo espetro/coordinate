@@ -16,15 +16,19 @@ import * as q from "./queue.ts";
 import type { AcpHandle } from "./acp.ts";
 import { acpPayloadOf, startAcpJob } from "./acp.ts";
 import { ConfigError, observabilityFull, slotLimit, validateConfig } from "./config.ts";
-import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
+import { argv0Of, matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
 import * as up from "./upgrade.ts";
 import { classify, driftRows, listProcs } from "./audit.ts";
+import { ProviderClient, resolveProvider } from "./provider.ts";
+import { claimOne, settleTask, renewTask, replayOutbox, heldClaims, heldClaimCount, settledProof, sanitizedConfig, renewBeforeS, DEFAULT_BRIDGE } from "./provider-bridge.ts";
+import { preemptionConfig, preemptCandidates, preemptionEnabled } from "./preemption.ts";
+import type { ProviderBridgeStats } from "./provider-bridge.ts";
 // Effect v4 for the daemon's async machinery: the claim loop, the backoff
 // sleep, the stop contract and the singleton-takeover probe. Deep module paths
 // keep the static build small (each Effect module compiles on its own) and the
 // import style is function-style, which is what Effect v4's tree-shaking
 // expects.
-import { gen, runPromise, race, sleep, succeed, sync } from "effect/Effect";
+import { gen, runPromise, race, sleep, succeed, sync, promise } from "effect/Effect";
 import type { Effect } from "effect/Effect";
 import { makeUnsafe as makeDeferredUnsafe, await as awaitDeferred, doneUnsafe as completeDeferred } from "effect/Deferred";
 import { millis as durationMillis } from "effect/Duration";
@@ -133,39 +137,6 @@ function jobEnv(jid: number, deadlineAt: string, attempt: string, maxAttempts: s
   e["COORDINATE_ATTEMPT"] = attempt;
   e["COORDINATE_MAX_ATTEMPTS"] = maxAttempts;
   return e;
-}
-
-// A shlex.split-style splitter for the scriptc subset: POSIX-style single and double quotes,
-// backslash escapes outside single quotes. Like shlex.split, an unterminated quote returns
-// null (Python raises ValueError); the caller then treats the string as unmatched.
-
-function argv0Of(kind: string, payload: q.Payload): string | null {
-  if (kind !== "cmd") {
-    return null;
-  }
-  const cmd = payload.cmd;
-  let toks: string[] | null = null;
-  if (typeof cmd === "string") {
-    toks = shlexSplit(cmd);
-  } else if (Array.isArray(cmd)) {
-    toks = cmd;
-  }
-  if (toks === null || toks.length === 0) {
-    return null;
-  }
-  if (toks[0] === "sh" || toks[0] === "bash" || toks[0] === "zsh") {
-    for (let i = 0; i < toks.length; i++) {
-      if (toks[i] === "-c" && i + 1 < toks.length) {
-        const inner = shlexSplit(toks[i + 1]);
-        if (inner === null || inner.length === 0) {
-          return null;
-        }
-        return inner[0];
-      }
-    }
-    return null;
-  }
-  return toks[0];
 }
 
 function spawnJob(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[], runningAcp: RunningAcp[]): cp.ChildProcess {
@@ -287,6 +258,19 @@ function killGroup(proc: cp.ChildProcess): void {
   } catch {
     // already gone
   }
+}
+
+// Whether this daemon's own running lists track a job. A tracked job is killed
+// through its child handle, so the recorded pgid must not also be signalled:
+// the two are the same process group, and a second kill would be redundant.
+function trackedHere(jid: number, running: Running[], runningAcp: RunningAcp[]): boolean {
+  for (const r of running) {
+    if (r.jid === jid) return true;
+  }
+  for (const ra of runningAcp) {
+    if (ra.jid === jid) return true;
+  }
+  return false;
 }
 
 // Startup can race another process that is still initializing or checkpointing
@@ -438,11 +422,120 @@ export async function run(): Promise<void> {
     }
   };
 
+  // Provider bridge state, if a provider is configured. Null means no
+  // provider: the daemon works exactly as before. The bridge holds the client
+  // and the bridge-level stats; the claim loop below adds provider work to the
+  // turn.
+  const providerResolution = resolveProvider();
+  if (providerResolution.reason !== null) {
+    process.stderr.write("coordinate: provider not usable: " + providerResolution.reason + "\n");
+  }
+  const providerClient = providerResolution.spec === null ? null : new ProviderClient(providerResolution.spec);
+  const providerCfg = sanitizedConfig({
+    scope: process.env["COORDINATE_PROVIDER_SCOPE"] ?? DEFAULT_BRIDGE.scope,
+    labels: {},
+    leaseS: Number(process.env["COORDINATE_PROVIDER_LEASE"] ?? DEFAULT_BRIDGE.leaseS),
+    waitS: Number(process.env["COORDINATE_PROVIDER_WAIT"] ?? DEFAULT_BRIDGE.waitS),
+    pollS: DEFAULT_BRIDGE.pollS,
+    cwd: null,
+    lane: null,
+  });
+  const providerStats: ProviderBridgeStats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null };
+  let lastProviderClaim = 0.0;
+  let lastProviderRenew = 0.0;
+  let lastProviderFlush = 0.0;
+  let lastPreempt = 0.0;
+  const preemptCfg = preemptionConfig();
+  // The provider's work happens on its own fiber, never inside the local claim
+  // loop. A provider that is slow or down must never stall local admission: the
+  // local turn has to keep claiming jobs while the provider round trip waits.
+  // The fiber is the only writer of the provider tables' network-facing state
+  // (claim, renew, settle, replay); the local turn only reads them.
+  let providerBusy = false;
+
   // One turn of the claim loop: reap the timed out, settle the finished jobs,
   // heartbeat the leases, then claim and spawn up to the machine cap.
   const turn = (): boolean => {
     let busy = false;
     const now = Date.now() / 1000;
+
+    // Preemption: shed work the machine no longer wants, so a queued job with
+    // more importance can take the slot. The policy is asymmetric on purpose:
+    // an agent session is never preempted by a script, and a script is only
+    // preempted for a job that outranks it by more than the configured
+    // margin. The margin is what stops a stream of nearly-equal priorities
+    // from killing each other off.
+    //
+    // Two phases, in this order, every turn:
+    //
+    //   1. Commit the requests that are already pending. The pending job's
+    //      process is killed first, then its row goes back to the queue. The
+    //      order matters: a row that is requeued before the process dies can be
+    //      claimed again while the old attempt is still running, and the work
+    //      would run twice at once.
+    //   2. Request new candidates. The request only records the intent; the
+    //      kill happens in phase 1 of the next turn.
+    //
+    // Phase 2 runs first in the loop's life but phase 1 commits first here, so
+    // a request never sits pending longer than one poll interval.
+    if (now - lastPreempt >= preemptCfg.pollS) {
+      // Phase 1: commit pending requests. The kill comes before the requeue.
+      for (const pending of q.pendingPreempts(db)) {
+        const reason = pending.preempt_reason === null ? "preempted" : pending.preempt_reason;
+        // ACP sessions are asked to stop through the protocol first, so the
+        // agent can wind down instead of being killed mid-turn.
+        if (pending.kind === "acp") {
+          for (let i = runningAcp.length - 1; i >= 0; i--) {
+            if (runningAcp[i].jid === pending.id) {
+              const sid = runningAcp[i].handle.sessionId;
+              if (sid !== null) {
+                runningAcp[i].handle.client.cancel(sid);
+              }
+              killGroup(runningAcp[i].handle.proc);
+              runningAcp.splice(i, 1);
+            }
+          }
+        }
+        for (let i = running.length - 1; i >= 0; i--) {
+          if (running[i].jid === pending.id) {
+            killGroup(running[i].proc);
+            running.splice(i, 1);
+          }
+        }
+        // The recorded pgid is the fallback for a job whose child the daemon
+        // no longer tracks (a resumed lease, a provider-claimed job).
+        if (pending.pgid !== null && pending.pgid > 1 && !trackedHere(pending.id, running, runningAcp)) {
+          try {
+            const target = process.platform === "win32" ? pending.pgid : -pending.pgid;
+            process.kill(target, "SIGKILL");
+          } catch {
+            // already gone
+          }
+        }
+        if (q.preemptJob(db, pending.id, reason)) {
+          busy = true;
+        }
+      }
+
+      // Phase 2: request new candidates, if the policy is on.
+      if (preemptionEnabled()) {
+        const shed = preemptCandidates(db);
+        // One candidate per demanded slot: shedding two running jobs for one
+        // waiting job would free capacity nobody asked for and throw away
+        // work that had nothing to do with the demand.
+        const claimedSlots = new Set<string>();
+        for (const cand of shed) {
+          if (claimedSlots.has(cand.key)) {
+            continue;
+          }
+          claimedSlots.add(cand.key);
+          if (q.requestPreempt(db, cand.jid, "preempted for job " + String(cand.forJid))) {
+            busy = true;
+          }
+        }
+      }
+      lastPreempt = now;
+    }
 
     for (const row of q.expiredRunning(db)) {
       const payload = JSON.parse(row.payload) as q.Payload;
@@ -604,37 +697,175 @@ export async function run(): Promise<void> {
     return busy;
   };
 
-  // The claim loop: a turn, then a backoff sleep that a stop signal cuts
-  // short. The sleep is a real timer (issue #5: a setImmediate pump spins one
-  // core at ~100%), so the daemon parks in the kernel while idle and still
-  // delivers SIGTERM/SIGINT between macrotasks.
-  //
-  // A turn can lose a race for the SQLite write lock (another process holds
-  // it, or WAL setup needs an exclusive lock). That is transient, so the turn
-  // is retried on the next tick instead of killing the daemon: an unhandled
-  // SQLITE_BUSY here used to exit the process and lose the queue with it.
-  const program = gen(function* () {
-    while (true) {
-      let busy = false;
-      try {
-        busy = yield* sync(() => turn());
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (/locked|busy/i.test(msg)) {
-          // Transient lock contention: back off a little and try again.
-          process.stderr.write("coordinate: database busy, retrying: " + msg + "\n");
-          delay = Math.max(delay, 0.1);
-        } else {
-          throw e;
-        }
+// One provider turn: claim one task, renew due leases, settle finished jobs,
+// flush the outbox. Runs in its own loop, never inside the local claim loop,
+// so a slow or dead provider cannot stall local admission. Every provider call
+// is awaited here; the local loop only reads the provider tables this writes.
+async function providerTick(): Promise<boolean> {
+  if (providerClient === null) {
+    return false;
+  }
+  let busy = false;
+  const now = Date.now() / 1000;
+
+  // 1. Claim one task per turn (rate-limited by pollS), and never hold more
+  //    than the machine can run: a busy device must not hoard provider leases.
+  if (now - lastProviderClaim >= providerCfg.pollS && heldClaimCount(db) < q.machineCap(db)) {
+    try {
+      const jid = await claimOne(db, providerClient, providerCfg, providerStats);
+      if (jid !== null) {
+        busy = true;
       }
-      delay = busy ? BACKOFF_MIN : Math.min(delay * 2, BACKOFF_MAX);
-      const signal = yield* race(sleep(durationMillis(delay * 1000)), awaitDeferred(stopSignal));
-      if (signal === "stop") {
-        return;
+    } catch {
+      // A provider failure is not the daemon's failure: try again next tick.
+    }
+    lastProviderClaim = now;
+  }
+
+  // 2. Renew provider claims for jobs whose lease is due. A queued job holds a
+  //    provider lease too, so it is renewed as well: otherwise the provider
+  //    hands the task to another holder while this machine still has it queued.
+  if (now - lastProviderRenew >= renewBeforeS(providerCfg)) {
+    for (const held of heldClaims(db)) {
+      let result: "renewed" | "lost" | "unreachable" = "unreachable";
+      try {
+        result = await renewTask(db, providerClient, held.taskId, held.epoch, held.token, providerCfg.leaseS);
+      } catch {
+        result = "unreachable";
+      }
+      if (result === "renewed") {
+        continue;
+      }
+      if (result !== "lost") {
+        // The provider is unreachable or the write failed for another reason.
+        // Do NOT stop the work: the provider may simply be down. The next tick
+        // tries again.
+        continue;
+      }
+      // The claim is definitively over: the provider gave the task away. This
+      // machine can no longer report the work as its own, so it stops.
+      const runningIdx = running.findIndex((r) => r.jid === held.jid);
+      if (runningIdx !== -1) {
+        killGroup(running[runningIdx].proc);
+        running.splice(runningIdx, 1);
+      }
+      const acpIdx = runningAcp.findIndex((r) => r.jid === held.jid);
+      if (acpIdx !== -1) {
+        killGroup(runningAcp[acpIdx].handle.proc);
+        runningAcp.splice(acpIdx, 1);
+      }
+      if (held.status === "running") {
+        q.finalizeTimedOut(db, held.jid, "provider claim lost");
+      } else {
+        q.cancel(db, held.jid);
+      }
+      busy = true;
+    }
+    lastProviderRenew = now;
+  }
+
+  // 3. Settle provider tasks for jobs that have finished (terminal state).
+  //    A finished job whose provider task is still claimed owes the provider a
+  //    report. The epoch and token fence the write, so a task the provider has
+  //    since given away refuses it and is recorded as claim_lost instead.
+  const finishedWithProvider = q.qAll(
+    db,
+    "SELECT j.id AS jid, j.status AS status, b.task_id AS task_id, b.epoch AS epoch, b.token AS token " +
+      "FROM jobs j JOIN provider_tasks b ON b.task_id = json_extract(j.payload, '$.provider_task') " +
+      "WHERE j.status IN ('done','failed','dead','timed_out') AND b.state='claimed'",
+    [],
+  ) as { jid: number; status: string; task_id: string; epoch: number; token: string }[];
+  for (const row of finishedWithProvider) {
+    const ok = row.status === "done";
+    const outcome = q.qOne(db, "SELECT outcome FROM jobs WHERE id=?", [row.jid]) as { outcome: string | null } | null;
+    const text = outcome?.outcome ?? (ok ? "completed" : "failed");
+    try {
+      await settleTask(db, providerClient, row.task_id, row.epoch, row.token, ok, text.slice(0, 1000), providerStats);
+    } catch {
+      // The bridge itself never throws, but a bug in it must not kill the loop.
+    }
+    busy = true;
+  }
+
+  // 4. Flush the outbox (replay writes the provider could not take).
+  if (now - lastProviderFlush >= 30) {
+    try {
+      const sent = await replayOutbox(db, providerClient, providerStats);
+      if (sent > 0) {
+        busy = true;
+      }
+    } catch {
+      // ignore
+    }
+    lastProviderFlush = now;
+  }
+
+  return busy;
+}
+
+// The provider loop: one turn every providerCfg.pollS seconds, independent of
+// the local claim loop. Its lifetime is the daemon's: the stop signal ends it,
+// and a slow provider never delays local admission. The stop flag is written by
+// the signal handler, which this loop reads on every turn.
+async function providerLoop(): Promise<void> {
+  while (true) {
+    if (stopping) {
+      break;
+    }
+    try {
+      providerBusy = await providerTick();
+    } catch (e) {
+      // A provider error is never fatal to the daemon.
+      process.stderr.write("coordinate: provider tick failed: " + (e instanceof Error ? e.message : String(e)) + "\n");
+    }
+    // Sleep in short slices so a stop is noticed within a second even when a
+    // provider round trip is in flight.
+    for (let i = 0; i < providerCfg.pollS * 10; i++) {
+      if (stopping) {
+        break;
+      }
+      await new Promise((res) => setTimeout(res, 100));
+    }
+  }
+}
+
+// The claim loop: a turn, then a backoff sleep that a stop signal cuts
+// short. The sleep is a real timer (issue #5: a setImmediate pump spins one
+// core at ~100%), so the daemon parks in the kernel while idle and still
+// delivers SIGTERM/SIGINT between macrotasks.
+//
+// A turn can lose a race for the SQLite write lock (another process holds
+// it, or WAL setup needs an exclusive lock). That is transient, so the turn
+// is retried on the next tick instead of killing the daemon: an unhandled
+// SQLITE_BUSY here used to exit the process and lose the queue with it.
+const program = gen(function* () {
+  // Start the provider loop as a detached fiber. It shares the db handle with
+  // the local loop; SQLite serializes the writes. A provider that never
+  // answers leaves this loop free to claim local work.
+  if (providerClient !== null) {
+    void providerLoop();
+  }
+  while (true) {
+    let busy = false;
+    try {
+      busy = yield* sync(() => turn());
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/locked|busy/i.test(msg)) {
+        // Transient lock contention: back off a little and try again.
+        process.stderr.write("coordinate: database busy, retrying: " + msg + "\n");
+        delay = Math.max(delay, 0.1);
+      } else {
+        throw e;
       }
     }
-  });
+    delay = busy ? BACKOFF_MIN : Math.min(delay * 2, BACKOFF_MAX);
+    const signal = yield* race(sleep(durationMillis(delay * 1000)), awaitDeferred(stopSignal));
+    if (signal === "stop") {
+      return;
+    }
+  }
+});
 
   await runPromise(program);
   // Shutdown path: the loop has drained, running children are detached, so

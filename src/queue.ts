@@ -102,7 +102,10 @@ export const SCHEMA = [
   claim_at REAL,
   outcome TEXT,
   pgid INTEGER,
-  pidfile TEXT
+  pidfile TEXT,
+  preemptions INTEGER NOT NULL DEFAULT 0,
+  preempt_requested INTEGER NOT NULL DEFAULT 0,
+  preempt_reason TEXT
 )`,
   `CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, priority DESC, run_at, id)`,
   `CREATE TABLE IF NOT EXISTS concurrency_slots(
@@ -216,6 +219,39 @@ export const SCHEMA = [
 )`,
   `CREATE INDEX IF NOT EXISTS idx_mailbox_owner ON mailbox(owner_id, state, deliver_at)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_dedupe ON mailbox(dedupe_key) WHERE dedupe_key IS NOT NULL`,
+  // The provider link: a job that came from a provider task carries the task's
+  // id and the claim that owns it. The epoch and token are what every
+  // settlement write must carry, so a holder whose lease ran out cannot settle
+  // a task another holder took. The token is the provider's secret; it is never
+  // printed.
+  `CREATE TABLE IF NOT EXISTS provider_tasks(
+  task_id TEXT PRIMARY KEY,
+  channel TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  token TEXT NOT NULL,
+  lease_until TEXT,
+  state TEXT NOT NULL DEFAULT 'claimed',
+  claimed_at REAL NOT NULL,
+  settled_at REAL,
+  outcome TEXT
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_provider_tasks_state ON provider_tasks(state, claimed_at)`,
+  // The outbox: what coordinate owes the provider and could not deliver yet. A
+  // provider that is down must not stop the queue, so the events wait here and
+  // are replayed when it comes back.
+  `CREATE TABLE IF NOT EXISTS provider_outbox(
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('complete','fail','release','renew')),
+  task_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  token TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '{}',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at REAL NOT NULL,
+  created_at REAL NOT NULL,
+  sent_at REAL
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_provider_outbox_pending ON provider_outbox(sent_at, next_attempt_at)`,
 ];
 
 // Statement lifecycle: every prepareRaw is tracked for the life of the
@@ -297,6 +333,9 @@ export interface Job {
   outcome: string | null;
   pgid: number | null;
   pidfile: string | null;
+  preemptions: number;
+  preempt_requested: number;
+  preempt_reason: string | null;
 }
 
 interface IdRow {
@@ -441,6 +480,9 @@ export function connect(): Database {  const p = dbPath();
     ["deadline_at", "REAL"],
     ["claim_at", "REAL"],
     ["outcome", "TEXT"],
+    ["preemptions", "INTEGER NOT NULL DEFAULT 0"],
+    ["preempt_requested", "INTEGER NOT NULL DEFAULT 0"],
+    ["preempt_reason", "TEXT"],
   ];
   for (const [col, typ] of cols) {
     if (have.indexOf(col) === -1) {
@@ -632,6 +674,10 @@ export interface Payload {
   agent?: string | null;
   prompt?: string | null;
   registry?: string | null;
+  // The provider task this job came from, when it came from one. The link is
+  // what makes the work traceable across devices: the provider's task id names
+  // the same work the local job runs.
+  provider_task?: string | null;
 }
 
 export function slotKeys(payload: Payload): string[] {
@@ -1011,6 +1057,168 @@ export function stats(db: Database): Record<string, number> {
     out[r.status] = r.c;
   }
   return out;
+}
+
+// --- preemption ------------------------------------------------------------
+//
+// Preemption is what lets a machine shed work it no longer wants, the way a
+// runtime yields a thread when something more urgent arrives. The queue holds
+// two kinds of work: agent sessions (long, adaptive, worth protecting) and
+// deterministic scripts (a tsc, a crop, a render). A script that holds a slot
+// for forty minutes starves the agents behind it, and the agent's complaint
+// ("tsc is holding the lock") is the symptom.
+//
+// The rule is asymmetric on purpose. A higher-priority job never kills a
+// lower-priority one automatically: the running job may be a third of the way
+// through a long render, and throwing that away costs more than it saves. What
+// the queue does instead is record the demand, so the operator (or the daemon,
+// under a configured policy) can decide.
+//
+// Preemption is a two-phase handshake, and the split matters:
+//
+//   Phase 1 (request): the daemon or the operator records that a running job
+//   should be shed. The job keeps running and keeps its lease for the moment.
+//   Phase 2 (commit): the daemon kills the process group, then the row is
+//   requeued.
+//
+// The split is what keeps a requeued attempt from running beside its
+// predecessor. If the row were requeued before the process died, the claim
+// loop could pick the job up again while the old process was still alive, and
+// the work would run twice at once. Requesting first and committing after the
+// kill closes that window.
+//
+// What is automatic:
+//   - A job that has been preempted is requeued, not lost. Its attempt counter
+//     carries over, so a job that keeps losing its slot eventually dies
+//     instead of looping forever.
+//   - The preempted job's process group is killed, because a requeue that
+//     leaves the old process running is exactly the double-execution the
+//     orphan reaper exists to prevent.
+//
+// What is not automatic:
+//   - Killing a running job to make room for a queued one. That needs an
+//     explicit instruction or a policy, because it trades a known cost for an
+//     unknown one.
+
+// A job that is a candidate for preemption: running, with a recorded process
+// group that can be signalled.
+export interface PreemptableJob {
+  id: number;
+  kind: string;
+  priority: number;
+  pgid: number | null;
+  leaseOwner: string | null;
+  runtimeUsedS: number;
+}
+
+// The running jobs whose priority is below `priority`. These are the ones a
+// higher-priority claimant could shed to make room.
+export function preemptableJobs(db: Database, priority: number): PreemptableJob[] {
+  const rows = qAll(
+    db,
+    "SELECT id, kind, priority, pgid, lease_owner, runtime_used_s FROM jobs WHERE status='running' AND priority < ? ORDER BY priority ASC, runtime_used_s ASC",
+    [priority],
+  ) as { id: number; kind: string; priority: number; pgid: number | null; lease_owner: string | null; runtime_used_s: number }[];
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    priority: r.priority,
+    pgid: r.pgid,
+    leaseOwner: r.lease_owner,
+    runtimeUsedS: r.runtime_used_s,
+  }));
+}
+
+// Phase 1: record that a running job should be shed. The job keeps running
+// until the daemon kills it and commits, so the lease stays held and no second
+// attempt can start beside the first.
+//
+// A job that is not running cannot be preempted, and a job whose preemption
+// was already requested is not requested twice: the daemon sees the flag and
+// does the kill.
+export function requestPreempt(db: Database, jid: number, reason: string): boolean {
+  using _tx = writeTx(db);
+  const cur = qRun(
+    db,
+    "UPDATE jobs SET preempt_requested=1, preempt_reason=? WHERE id=? AND status='running' AND preempt_requested=0",
+    [reason, jid],
+  );
+  if (cur.changes > 0) {
+    emit(db, jid, "preempt_requested", { reason: reason });
+  }
+  return cur.changes > 0;
+}
+
+// The running jobs with a pending preemption request, oldest request first.
+export function pendingPreempts(db: Database): { id: number; kind: string; pgid: number | null; preempt_reason: string | null }[] {
+  return qAll(
+    db,
+    "SELECT id, kind, pgid, preempt_reason FROM jobs WHERE status='running' AND preempt_requested=1 ORDER BY id",
+    [],
+  ) as { id: number; kind: string; pgid: number | null; preempt_reason: string | null }[];
+}
+
+// Whether a job has a pending preemption request.
+export function preemptRequested(db: Database, jid: number): boolean {
+  const row = qOne(db, "SELECT preempt_requested FROM jobs WHERE id=?", [jid]) as { preempt_requested: number } | null;
+  return row !== null && row.preempt_requested === 1;
+}
+
+// Phase 2: commit a preemption. The process group must already be dead (or
+// be killed by the caller right after this returns), because the row goes back
+// to the queue here and the claim loop may pick it up immediately.
+//
+// A preempted job is not failed and not dead. It is queued again, so it
+// resumes once the slot it was holding frees up. The attempt counter is what
+// stops a job from being preempted forever: a job that loses its slot more
+// times than it has attempts ends up dead, and `coordinate dead retry` is the
+// way to give it another life.
+export function preemptJob(db: Database, jid: number, reason: string): boolean {
+  using _tx = writeTx(db);
+  chargeRuntime(db, jid);
+  const cur = qRun(
+    db,
+    "UPDATE jobs SET status='queued', lease_owner=NULL, lease_expires_at=NULL, waiting_on=NULL, claim_at=NULL, deadline_at=NULL, pgid=NULL, pidfile=NULL, preempt_requested=0, preempt_reason=NULL, preemptions=preemptions+1 WHERE id=? AND status='running'",
+    [jid],
+  );
+  qRun(db, "DELETE FROM concurrency_slots WHERE job_id=?", [jid]);
+  qRun(db, "DELETE FROM leases WHERE owner_id=?", ["job:" + jid]);
+  if (cur.changes > 0) {
+    emit(db, jid, "preempted", { reason: reason, priority: jobPriority(db, jid) });
+    // A job that has been preempted too many times dies instead of looping.
+    // The threshold is max_attempts: a job that loses its slot this many times
+    // is dead. The attempts counter is only incremented when the job actually
+    // starts running (in the claim loop).
+    qRun(
+      db,
+      "UPDATE jobs SET status='dead', outcome=? WHERE id=? AND status='queued' AND preemptions>=max_attempts",
+      ["preempted too many times: " + reason, jid],
+    );
+  }
+  return cur.changes > 0;
+}
+
+// The priority of a job, read back after a preempt so the event carries it.
+export function jobPriority(db: Database, jid: number): number {
+  const row = qOne(db, "SELECT priority FROM jobs WHERE id=?", [jid]) as { priority: number } | null;
+  return row === null ? 0 : row.priority;
+}
+
+// Raise the priority of a queued job. This is the demand signal: the job
+// moves to the front of the claim order, and a preemption policy (or an
+// operator) can see that something important is waiting.
+export function setPriority(db: Database, jid: number, priority: number): boolean {
+  const cur = qRun(db, "UPDATE jobs SET priority=? WHERE id=? AND status IN ('queued','waiting')", [priority, jid]);
+  if (cur.changes > 0) {
+    emit(db, jid, "reprioritized", { priority: priority });
+  }
+  return cur.changes > 0;
+}
+
+// How many times a job has been preempted.
+export function preemptionCount(db: Database, jid: number): number {
+  const row = qOne(db, "SELECT preemptions FROM jobs WHERE id=?", [jid]) as { preemptions: number } | null;
+  return row === null ? 0 : row.preemptions;
 }
 
 export function getJob(db: Database, jid: number): Job | null {
@@ -1492,6 +1700,132 @@ export function setSession(db: Database, jid: number, owner: string, session: st
 
 export function setProc(db: Database, jid: number, owner: string, pgid: number): void {
   qRun(db, "UPDATE jobs SET pgid=? WHERE id=? AND status='running' AND lease_owner=?", [pgid, jid, owner]);
+}
+
+// --- provider tasks and the outbox ---
+
+export interface ProviderTaskRow {
+  task_id: string;
+  channel: string;
+  epoch: number;
+  token: string;
+  lease_until: string | null;
+  state: string;
+  claimed_at: number;
+  settled_at: number | null;
+  outcome: string | null;
+}
+
+// Remember the provider claim that owns a task. The token is the provider's
+// secret: it is stored here so a settlement write can carry it, and it never
+// leaves this machine.
+export function recordProviderTask(
+  db: Database,
+  taskId: string,
+  channel: string,
+  epoch: number,
+  token: string,
+  leaseUntil: string,
+): void {
+  const now = Date.now() / 1000;
+  qRun(
+    db,
+    "INSERT INTO provider_tasks(task_id,channel,epoch,token,lease_until,state,claimed_at) VALUES(?,?,?,?,?,'claimed',?) " +
+      "ON CONFLICT(task_id) DO UPDATE SET channel=excluded.channel, epoch=excluded.epoch, token=excluded.token, " +
+      "lease_until=excluded.lease_until, state='claimed', claimed_at=excluded.claimed_at, settled_at=NULL, outcome=NULL",
+    [taskId, channel, epoch, token, leaseUntil, now],
+  );
+}
+
+export function getProviderTask(db: Database, taskId: string): ProviderTaskRow | null {
+  return qOne(db, "SELECT * FROM provider_tasks WHERE task_id=?", [taskId]) as ProviderTaskRow | null;
+}
+
+export function listProviderTasks(db: Database, state: string | null): ProviderTaskRow[] {
+  if (state === null) {
+    return qAll(db, "SELECT * FROM provider_tasks ORDER BY claimed_at DESC", []) as ProviderTaskRow[];
+  }
+  return qAll(db, "SELECT * FROM provider_tasks WHERE state=? ORDER BY claimed_at DESC", [state]) as ProviderTaskRow[];
+}
+
+// Move a task to its settled state. The epoch must match: a holder whose lease
+// ran out and whose task was taken over must not be able to mark it done.
+export function settleProviderTask(db: Database, taskId: string, epoch: number, state: string, outcome: string | null): boolean {
+  const cur = qRun(db, "UPDATE provider_tasks SET state=?, settled_at=?, outcome=? WHERE task_id=? AND epoch=? AND state='claimed'", [
+    state,
+    Date.now() / 1000,
+    outcome,
+    taskId,
+    epoch,
+  ]);
+  return cur.changes > 0;
+}
+
+// Extend a claim's recorded lease, so the row says how long coordinate may
+// keep working on the task.
+export function renewProviderTask(db: Database, taskId: string, epoch: number, leaseUntil: string): boolean {
+  const cur = qRun(db, "UPDATE provider_tasks SET lease_until=? WHERE task_id=? AND epoch=? AND state='claimed'", [leaseUntil, taskId, epoch]);
+  return cur.changes > 0;
+}
+
+export interface OutboxRow {
+  id: number;
+  kind: string;
+  task_id: string;
+  epoch: number;
+  token: string;
+  payload: string;
+  attempts: number;
+  next_attempt_at: number;
+  created_at: number;
+  sent_at: number | null;
+}
+
+// Queue a write for the provider. The provider being down must not stop the
+// queue, so the write waits here and is replayed.
+export function enqueueOutbox(db: Database, kind: string, taskId: string, epoch: number, token: string, payload: Record<string, unknown>): number {
+  const now = Date.now() / 1000;
+  const r = qRun(db, "INSERT INTO provider_outbox(kind,task_id,epoch,token,payload,next_attempt_at,created_at) VALUES(?,?,?,?,?,?,?)", [
+    kind,
+    taskId,
+    epoch,
+    token,
+    JSON.stringify(payload),
+    now,
+    now,
+  ]);
+  return Number(r.lastInsertRowid);
+}
+
+// The writes the provider still owes, oldest first.
+export function pendingOutbox(db: Database, limit: number): OutboxRow[] {
+  const now = Date.now() / 1000;
+  return qAll(db, "SELECT * FROM provider_outbox WHERE sent_at IS NULL AND next_attempt_at<=? ORDER BY id LIMIT ?", [now, limit]) as OutboxRow[];
+}
+
+// Mark a write delivered.
+export function markOutboxSent(db: Database, id: number): void {
+  qRun(db, "UPDATE provider_outbox SET sent_at=? WHERE id=?", [Date.now() / 1000, id]);
+}
+
+// A write that failed waits longer before it is tried again, with a cap so a
+// permanently bad write does not spin.
+export function backoffOutbox(db: Database, id: number): void {
+  const row = qOne(db, "SELECT attempts FROM provider_outbox WHERE id=?", [id]) as { attempts: number } | null;
+  const attempts = row === null ? 1 : row.attempts + 1;
+  const delay = Math.min(300, 2 ** Math.min(attempts, 8));
+  qRun(db, "UPDATE provider_outbox SET attempts=?, next_attempt_at=? WHERE id=?", [attempts, Date.now() / 1000 + delay, id]);
+}
+
+// Drop a settled write that the provider refused because the claim was over:
+// replaying it would only fail again, and the task moved on.
+export function dropOutbox(db: Database, id: number): void {
+  qRun(db, "DELETE FROM provider_outbox WHERE id=?", [id]);
+}
+
+export function countOutbox(db: Database): number {
+  const row = qOne(db, "SELECT COUNT(*) AS c FROM provider_outbox WHERE sent_at IS NULL", []) as { c: number } | null;
+  return row === null ? 0 : row.c;
 }
 
 export { configPath, dbPath };

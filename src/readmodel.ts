@@ -46,6 +46,9 @@ export interface JobRecord {
   waiting_on: string | null;
   attempts: number;
   max_attempts: number;
+  preemptions: number;
+  preempt_requested: number;
+  preempt_reason: string | null;
   created_at: number;
   max_runtime_s: number | null;
   runtime_used_s: number;
@@ -105,6 +108,9 @@ export function jobRecord(job: q.Job): JobRecord {
     waiting_on: job.waiting_on,
     attempts: job.attempts,
     max_attempts: job.max_attempts,
+    preemptions: job.preemptions,
+    preempt_requested: job.preempt_requested,
+    preempt_reason: job.preempt_reason,
     created_at: job.created_at,
     max_runtime_s: job.max_runtime_s,
     runtime_used_s: job.runtime_used_s,
@@ -270,6 +276,7 @@ export interface WhyRecord {
   status: string;
   attempts: number;
   max_attempts: number;
+  preemptions: number;
   blockers: WhyBlocker[];
   state: string;
   detail: string;
@@ -357,6 +364,7 @@ export function whyJob(db: Database, jid: number): WhyRecord | null {
     status: job.status,
     attempts: job.attempts,
     max_attempts: job.max_attempts,
+    preemptions: job.preemptions,
     blockers,
     state,
     detail,
