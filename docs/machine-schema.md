@@ -37,6 +37,9 @@ The human table printed by `coordinate jobs` without `--json` is **not the machi
 | `waiting_on` | string or null | Event id a parked job waits for |
 | `attempts` | number | Starts so far |
 | `max_attempts` | number | Starts allowed |
+| `preemptions` | number | How many times the job has been shed by the preemption policy |
+| `preempt_requested` | number | `1` when a preemption request is pending for this job, `0` otherwise |
+| `preempt_reason` | string or null | Why the job was requested for preemption |
 | `created_at` | number | Enqueue time, epoch seconds |
 | `max_runtime_s` | number or null | Runtime budget in seconds |
 | `runtime_used_s` | number | Budget already consumed |
@@ -96,6 +99,7 @@ The record contains paths and sizes without the output. A terminal event's `data
 | `id` | number | Job id |
 | `status` | string | The job's current state |
 | `attempts`, `max_attempts` | number | Starts so far and starts allowed |
+| `preemptions` | number | How many times the job has been shed by the preemption policy |
 | `state` | string | The readable state (`queued`, `scheduled`, `waiting`, `running`, `failed`, `dead`, `timed_out`, `done`) |
 | `detail` | string | One line saying what holds the job |
 | `blockers` | object array | `{reason, detail}` per blocker: `waiting_on`, `run_at`, `no_daemon`, `machine_cap`, `repo_cap`, `tool_slot`, `runtime_budget` |

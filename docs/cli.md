@@ -41,6 +41,7 @@ coordinate <verb> [args]
 | `lease list` / `lease waits` | Prints live leases or queued waits as NDJSON |
 | `run [--wait DUR] [--key KEY] [--cost N] [--fail-fast] [--label TEXT] -- <cmd...>` | Runs a command under a tool lease. It chooses the key from the same table as the daemon, waits when that key is full, refreshes the lease during the run and releases it at exit. Commands that don't match the table run without a lease |
 | `forward --exec <command> [--once] [--since ID] [--kinds a,b] [--cursor FILE]` | Runs a command for each event |
+| `preempt [id] [--for id] [--priority N] [--margin N] [--dry]` | Shows which running jobs could be shed, asks for one to be shed, or raises a waiting job's priority. See [Preemption](#preemption) |
 | `tui` | Opens the interactive [triage screen](#the-triage-screen). It needs a terminal |
 
 ## Help and discoverability
@@ -214,6 +215,37 @@ batch = 4
 
 A job claims the lane named by its `--lane` value (or its kind, when a lane of that name exists, so `acp` jobs take the `acp` lane without any flag). A lane's limit is also the cost each of its claims spends on the machine key: with `batch = 0.5`, two batch jobs share one unit and still leave room for a seat. A spent lane blocks only its own class; other lanes and unlaned jobs keep claiming. Seats always spend 1.
 
+## Preemption
+
+The preemption policy lets a long-running deterministic script be shed so a higher-priority job can take its slot. It is **off by default** and must be explicitly enabled with `COORDINATE_PREEMPT=1`.
+
+The `preempt` verb is the operator's view of the policy:
+
+```
+coordinate preempt [jobId] [--for jobId] [--priority N] [--margin N] [--dry]
+```
+
+With no arguments it lists the running jobs that the automatic policy would shed, given the current demand and the configured margin/grace. Each candidate shows its `jid`, `kind`, `priority`, `pgid`, the waiting job it would be shed for (`for_jid`, `for_priority`), the slot `key`, and how long it has been running (`elapsed_s`). Foreign `pid:` lease holders on demanded keys are also reported.
+
+With `jobId` and no `--priority`, it records a preemption request for that running job. The daemon owns the child and will stop the process group before requeuing the job. The request is visible in the job row as `preempt_requested=1` with a `preempt_reason`.
+
+With `--dry`, it reports what would happen without recording the request.
+
+With `--priority N` on a queued or waiting job, it raises that job's priority (the demand signal). The priority bump makes the job more likely to be the one a candidate is shed for.
+
+With `--margin N` on a listing call, it overrides the configured margin for this listing only.
+
+The automatic daemon policy (enabled by `COORDINATE_PREEMPT=1`) evaluates candidates every `COORDINATE_PREEMPT_POLL_S` seconds (default 5). A running job is a candidate only if:
+
+- Its kind is not protected (`acp` and `service` are protected by default; set `COORDINATE_PREEMPT_AGENTS=1` or `COORDINATE_PREEMPT_SERVICES=1` to allow them).
+- It has been running longer than `COORDINATE_PREEMPT_GRACE_S` seconds (default 60; uses wall-clock elapsed since `claim_at`).
+- A queued or waiting job outranks it by more than `COORDINATE_PREEMPT_MARGIN` priority points (default 10).
+- It holds a lease on the slot key the waiting job needs.
+
+Among candidates, the lowest-priority job is shed first; ties go to the longest-running job. Only one candidate per demanded slot is shed per poll.
+
+When the daemon commits a preemption, it kills the old process group (ACP sessions receive `session/cancel` first) before requeuing the job. The requeued job's `attempts` counter is **not** incremented by the preempt itself — only the next claim does that — so a preempted job gets a fresh attempt when it runs again. The `preemptions` counter tracks how many times the job has been shed; if `preemptions >= max_attempts` the job is marked `dead` instead of requeued, preventing an infinite preempt/requeue loop.
+
 ## Environment
 
 | Variable | Default | Meaning |
@@ -225,6 +257,12 @@ A job claims the lane named by its `--lane` value (or its kind, when a lane of t
 | `COORDINATE_LEASE_S` | 30 | Seconds before a silent job counts as dead |
 | `COORDINATE_ACP_CMD` | (unset) | Replaces the command from the registry with this command line (split on spaces) for every `--acp` job. The registry file must still load and list the agent |
 | `COORDINATE_OBSERVABILITY` | (unset) | Overrides `[observability] mode` in config.toml: `queue-only` or `full` |
+| `COORDINATE_PREEMPT` | (unset) | Set to `1`, `on` or `true` to enable automatic preemption of running jobs for higher-priority waiters. See [Preemption](#preemption) |
+| `COORDINATE_PREEMPT_POLL_S` | 5 | How often the daemon evaluates preemption candidates, in seconds |
+| `COORDINATE_PREEMPT_MARGIN` | 10 | Minimum priority gap required before a running job is shed for a waiter |
+| `COORDINATE_PREEMPT_GRACE_S` | 60 | Seconds a running job must have been running before it can be shed |
+| `COORDINATE_PREEMPT_AGENTS` | (unset) | Set to `1` to allow ACP agent sessions to be preempted |
+| `COORDINATE_PREEMPT_SERVICES` | (unset) | Set to `1` to allow service-kind jobs to be preempted |
 
 ## ACP agent sessions
 

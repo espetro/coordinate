@@ -16,11 +16,12 @@ import * as q from "./queue.ts";
 import type { AcpHandle } from "./acp.ts";
 import { acpPayloadOf, startAcpJob } from "./acp.ts";
 import { ConfigError, observabilityFull, slotLimit, validateConfig } from "./config.ts";
-import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
+import { argv0Of, matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
 import * as up from "./upgrade.ts";
 import { classify, driftRows, listProcs } from "./audit.ts";
 import { ProviderClient, resolveProvider } from "./provider.ts";
 import { claimOne, settleTask, renewTask, replayOutbox, heldClaims, heldClaimCount, settledProof, sanitizedConfig, renewBeforeS, DEFAULT_BRIDGE } from "./provider-bridge.ts";
+import { preemptionConfig, preemptCandidates, preemptionEnabled } from "./preemption.ts";
 import type { ProviderBridgeStats } from "./provider-bridge.ts";
 // Effect v4 for the daemon's async machinery: the claim loop, the backoff
 // sleep, the stop contract and the singleton-takeover probe. Deep module paths
@@ -136,39 +137,6 @@ function jobEnv(jid: number, deadlineAt: string, attempt: string, maxAttempts: s
   e["COORDINATE_ATTEMPT"] = attempt;
   e["COORDINATE_MAX_ATTEMPTS"] = maxAttempts;
   return e;
-}
-
-// A shlex.split-style splitter for the scriptc subset: POSIX-style single and double quotes,
-// backslash escapes outside single quotes. Like shlex.split, an unterminated quote returns
-// null (Python raises ValueError); the caller then treats the string as unmatched.
-
-function argv0Of(kind: string, payload: q.Payload): string | null {
-  if (kind !== "cmd") {
-    return null;
-  }
-  const cmd = payload.cmd;
-  let toks: string[] | null = null;
-  if (typeof cmd === "string") {
-    toks = shlexSplit(cmd);
-  } else if (Array.isArray(cmd)) {
-    toks = cmd;
-  }
-  if (toks === null || toks.length === 0) {
-    return null;
-  }
-  if (toks[0] === "sh" || toks[0] === "bash" || toks[0] === "zsh") {
-    for (let i = 0; i < toks.length; i++) {
-      if (toks[i] === "-c" && i + 1 < toks.length) {
-        const inner = shlexSplit(toks[i + 1]);
-        if (inner === null || inner.length === 0) {
-          return null;
-        }
-        return inner[0];
-      }
-    }
-    return null;
-  }
-  return toks[0];
 }
 
 function spawnJob(db: Database, jid: number, owner: string, kind: string, payload: q.Payload, running: Running[], runningAcp: RunningAcp[]): cp.ChildProcess {
@@ -290,6 +258,19 @@ function killGroup(proc: cp.ChildProcess): void {
   } catch {
     // already gone
   }
+}
+
+// Whether this daemon's own running lists track a job. A tracked job is killed
+// through its child handle, so the recorded pgid must not also be signalled:
+// the two are the same process group, and a second kill would be redundant.
+function trackedHere(jid: number, running: Running[], runningAcp: RunningAcp[]): boolean {
+  for (const r of running) {
+    if (r.jid === jid) return true;
+  }
+  for (const ra of runningAcp) {
+    if (ra.jid === jid) return true;
+  }
+  return false;
 }
 
 // Startup can race another process that is still initializing or checkpointing
@@ -463,6 +444,8 @@ export async function run(): Promise<void> {
   let lastProviderClaim = 0.0;
   let lastProviderRenew = 0.0;
   let lastProviderFlush = 0.0;
+  let lastPreempt = 0.0;
+  const preemptCfg = preemptionConfig();
   // The provider's work happens on its own fiber, never inside the local claim
   // loop. A provider that is slow or down must never stall local admission: the
   // local turn has to keep claiming jobs while the provider round trip waits.
@@ -475,6 +458,84 @@ export async function run(): Promise<void> {
   const turn = (): boolean => {
     let busy = false;
     const now = Date.now() / 1000;
+
+    // Preemption: shed work the machine no longer wants, so a queued job with
+    // more importance can take the slot. The policy is asymmetric on purpose:
+    // an agent session is never preempted by a script, and a script is only
+    // preempted for a job that outranks it by more than the configured
+    // margin. The margin is what stops a stream of nearly-equal priorities
+    // from killing each other off.
+    //
+    // Two phases, in this order, every turn:
+    //
+    //   1. Commit the requests that are already pending. The pending job's
+    //      process is killed first, then its row goes back to the queue. The
+    //      order matters: a row that is requeued before the process dies can be
+    //      claimed again while the old attempt is still running, and the work
+    //      would run twice at once.
+    //   2. Request new candidates. The request only records the intent; the
+    //      kill happens in phase 1 of the next turn.
+    //
+    // Phase 2 runs first in the loop's life but phase 1 commits first here, so
+    // a request never sits pending longer than one poll interval.
+    if (now - lastPreempt >= preemptCfg.pollS) {
+      // Phase 1: commit pending requests. The kill comes before the requeue.
+      for (const pending of q.pendingPreempts(db)) {
+        const reason = pending.preempt_reason === null ? "preempted" : pending.preempt_reason;
+        // ACP sessions are asked to stop through the protocol first, so the
+        // agent can wind down instead of being killed mid-turn.
+        if (pending.kind === "acp") {
+          for (let i = runningAcp.length - 1; i >= 0; i--) {
+            if (runningAcp[i].jid === pending.id) {
+              const sid = runningAcp[i].handle.sessionId;
+              if (sid !== null) {
+                runningAcp[i].handle.client.cancel(sid);
+              }
+              killGroup(runningAcp[i].handle.proc);
+              runningAcp.splice(i, 1);
+            }
+          }
+        }
+        for (let i = running.length - 1; i >= 0; i--) {
+          if (running[i].jid === pending.id) {
+            killGroup(running[i].proc);
+            running.splice(i, 1);
+          }
+        }
+        // The recorded pgid is the fallback for a job whose child the daemon
+        // no longer tracks (a resumed lease, a provider-claimed job).
+        if (pending.pgid !== null && pending.pgid > 1 && !trackedHere(pending.id, running, runningAcp)) {
+          try {
+            const target = process.platform === "win32" ? pending.pgid : -pending.pgid;
+            process.kill(target, "SIGKILL");
+          } catch {
+            // already gone
+          }
+        }
+        if (q.preemptJob(db, pending.id, reason)) {
+          busy = true;
+        }
+      }
+
+      // Phase 2: request new candidates, if the policy is on.
+      if (preemptionEnabled()) {
+        const shed = preemptCandidates(db);
+        // One candidate per demanded slot: shedding two running jobs for one
+        // waiting job would free capacity nobody asked for and throw away
+        // work that had nothing to do with the demand.
+        const claimedSlots = new Set<string>();
+        for (const cand of shed) {
+          if (claimedSlots.has(cand.key)) {
+            continue;
+          }
+          claimedSlots.add(cand.key);
+          if (q.requestPreempt(db, cand.jid, "preempted for job " + String(cand.forJid))) {
+            busy = true;
+          }
+        }
+      }
+      lastPreempt = now;
+    }
 
     for (const row of q.expiredRunning(db)) {
       const payload = JSON.parse(row.payload) as q.Payload;

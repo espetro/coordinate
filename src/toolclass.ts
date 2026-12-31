@@ -7,6 +7,7 @@ import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { toolClasses } from "./config.ts";
+import type { Payload } from "./queue.ts";
 
 export function toolSlotKey(cls: string, proj: string): string {
   return "tool:" + cls + ":" + proj;
@@ -98,6 +99,39 @@ export function projectKey(cwd: string | null): string {
     }
     d = parent;
   }
+}
+
+// The program a cmd job runs, resolved through the shell wrapper when the
+// command is `sh -c '...'`. The daemon uses it to classify the spawn into a
+// tool class; the preemption policy uses it to predict the slot key a queued
+// job will need.
+export function argv0Of(kind: string, payload: Payload): string | null {
+  if (kind !== "cmd") {
+    return null;
+  }
+  const cmd = payload.cmd;
+  let toks: string[] | null = null;
+  if (typeof cmd === "string") {
+    toks = shlexSplit(cmd);
+  } else if (Array.isArray(cmd)) {
+    toks = cmd;
+  }
+  if (toks === null || toks.length === 0) {
+    return null;
+  }
+  if (toks[0] === "sh" || toks[0] === "bash" || toks[0] === "zsh") {
+    for (let i = 0; i < toks.length; i++) {
+      if (toks[i] === "-c" && i + 1 < toks.length) {
+        const inner = shlexSplit(toks[i + 1]);
+        if (inner === null || inner.length === 0) {
+          return null;
+        }
+        return inner[0];
+      }
+    }
+    return null;
+  }
+  return toks[0];
 }
 
 export function shlexSplit(s: string): string[] | null {

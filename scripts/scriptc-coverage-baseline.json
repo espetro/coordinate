@@ -1,9 +1,9 @@
 {
   "entry": "src/main-elf.ts",
   "compilerVersion": "0.6.1",
-  "statementsTotal": 19514,
-  "statementsStatic": 19502,
-  "statementsDynamic": 4474,
+  "statementsTotal": 19720,
+  "statementsStatic": 19708,
+  "statementsDynamic": 4497,
   "percentStatic": 99,
   "ourDiagnostics": [
     {
@@ -45,8 +45,8 @@
     {
       "code": "SC6101",
       "file": "src/daemon.ts",
-      "line": 780,
-      "message": "15 functions that likely run often use untyped values, which runs slower than typed code:"
+      "line": 841,
+      "message": "17 functions that likely run often use untyped values, which runs slower than typed code:"
     }
   ]
 }

@@ -114,6 +114,81 @@ kill "$NEW_PID" 2>/dev/null || true
 step "daemon --help does not touch the running daemon"
 "$BIN" daemon --help >/dev/null
 
+# --- preemption on the compiled artifact ---
+# The preemption verbs are the ones where the native parser's absent-option
+# value ("" for a value option, not undefined) decides the behaviour: an
+# absent --priority must not read as priority 0. The battery exercises the
+# whole chain on the artifact: request, commit by the daemon, requeue.
+
+step "preempt --help"
+"$BIN" preempt --help >/dev/null
+
+step "preempt lists candidates with no arguments"
+"$BIN" preempt >/dev/null
+
+step "preempt --margin is honoured"
+"$BIN" preempt --margin 100 >/dev/null
+
+step "preempt requests a running job and the daemon commits it"
+# A script that outlives its welcome: the daemon owns the child, so the CLI
+# only records the intent and the daemon does the killing.
+LONG_SCRIPT="$TMP/long.sh"
+printf '#!/bin/sh\nwhile true; do echo tick >> %s/ticks.log; sleep 1; done\n' "$TMP" > "$LONG_SCRIPT"
+chmod +x "$LONG_SCRIPT"
+"$BIN" enqueue --repo "smoke-repo" --priority 1 -- "$LONG_SCRIPT" >/dev/null
+
+COORDINATE_PREEMPT_POLL_S=1 "$BIN" daemon >"$TMP/preempt-daemon.log" 2>&1 &
+PREEMPT_DAEMON_PID=$!
+# The daemon needs a moment to claim and spawn the job.
+for _ in $(seq 1 40); do
+  if "$BIN" jobs --json | grep -q '"status":"running"'; then break; fi
+  sleep 0.25
+done
+if ! "$BIN" jobs --json | grep -q '"status":"running"'; then
+  echo "smoke: the preempt battery's job never started" >&2
+  cat "$TMP/preempt-daemon.log" >&2
+  kill "$PREEMPT_DAEMON_PID" 2>/dev/null || true
+  exit 1
+fi
+
+PREEMPT_JID="$("$BIN" jobs --json | node -e 'const lines=require("fs").readFileSync(0,"utf-8").trim().split("\n").filter(Boolean).map((l)=>JSON.parse(l));const r=lines.find((x)=>x.status==="running");console.log(r?r.id:"")')"
+if [ -z "$PREEMPT_JID" ]; then
+  echo "smoke: the preempt battery found no running job" >&2
+  kill "$PREEMPT_DAEMON_PID" 2>/dev/null || true
+  exit 1
+fi
+
+# --dry reports without touching the job.
+DRY_OUT="$("$BIN" preempt "$PREEMPT_JID" --dry)"
+case "$DRY_OUT" in
+  *'"would_preempt"'*) ;;
+  *) echo "smoke: preempt --dry did not report: $DRY_OUT" >&2; exit 1 ;;
+esac
+if ! "$BIN" jobs --json | grep -q '"status":"running"'; then
+  echo "smoke: preempt --dry changed the job" >&2
+  exit 1
+fi
+
+# The real request records the intent and the daemon commits it.
+REQ_OUT="$("$BIN" preempt "$PREEMPT_JID")"
+case "$REQ_OUT" in
+  *'"preempt_requested"'*) ;;
+  *) echo "smoke: preempt did not record the request: $REQ_OUT" >&2; exit 1 ;;
+esac
+COMMITTED=0
+for _ in $(seq 1 60); do
+  if "$BIN" jobs --json | grep -q '"preemptions":[1-9]'; then COMMITTED=1; break; fi
+  sleep 0.25
+done
+if [ "$COMMITTED" -ne 1 ]; then
+  echo "smoke: the daemon never committed the preempt request" >&2
+  cat "$TMP/preempt-daemon.log" >&2
+  kill "$PREEMPT_DAEMON_PID" 2>/dev/null || true
+  exit 1
+fi
+kill "$PREEMPT_DAEMON_PID" 2>/dev/null || true
+wait "$PREEMPT_DAEMON_PID" 2>/dev/null || true
+
 # --- provider verbs against a real HTTP board fixture ---
 # This exercises the compiled binary's child-process provider transport, the
 # NDJSON protocol, the adapter's official SDK calls, and epoch/token fencing on

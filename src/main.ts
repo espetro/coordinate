@@ -994,6 +994,27 @@ function buildCommands(): Record<string, CommandDef> {
     },
   }) as unknown as CommandDef;
 
+  // Preemption: the operator's view of who could shed work and how to ask for
+  // it. The daemon's own policy (COORDINATE_PREEMPT) does the automatic half;
+  // these verbs are the manual half, for the moment an agent says "tsc is
+  // holding the lock" and the operator wants the slot back.
+  cmds["preempt"] = command("shows which running jobs could be shed, or sheds one", {
+    args: [{ name: "id", description: "running job id to shed", optional: true }],
+    options: {
+      "for": str({ description: "queued job id the slot is wanted for", metavar: "ID" }),
+      priority: str({ description: "raise a queued job's priority instead of shedding", metavar: "N" }),
+      margin: str({ description: "minimum priority difference to shed (default 10)", metavar: "N" }),
+      dry: bool({ description: "show what would happen without signalling anything" }),
+    },
+    handler: (o: unknown, a: unknown[]) => {
+      // An absent optional positional arrives as null on the native path, so
+      // normalize here before the length checks below.
+      const args = (a as (string | null)[]).filter((x): x is string => typeof x === "string" && x !== "");
+      const opts = asRecord(o);
+      return cmdPreempt(q.connect(), args, opts);
+    },
+  }) as unknown as CommandDef;
+
   cmds["health"] = command("prints a fixed queue summary for scripts and panels", {
     options: { json: bool({ description: "one JSON object" }) },
     handler: (o: unknown) => {
@@ -1244,6 +1265,77 @@ function cmdProviderTasks(db: Database, o: Record<string, unknown>): void {
   for (const r of q.listProviderTasks(db, state)) {
     process.stdout.write(JSON.stringify({ task: r.task_id, scope: r.channel, state: r.state, epoch: r.epoch, lease_until: r.lease_until, outcome: r.outcome }) + "\n");
   }
+}
+
+// --- preemption verbs ------------------------------------------------------
+// The operator's half of preemption: see who could shed work, and ask for a
+// slot back. The daemon's own policy (COORDINATE_PREEMPT) does the automatic
+// half; these verbs are the manual half, for when an agent says "tsc is
+// holding the lock" and the operator wants the slot back now.
+
+async function cmdPreempt(db: Database, args: string[], opts: Record<string, unknown>): Promise<void> {
+  const { preemptionConfig, preemptCandidates, foreignHolders } = await import("./preemption.ts");
+  const cfg = preemptionConfig();
+  // An absent option arrives as "" (the library's zero value for a value
+  // option), never as undefined. optStr/optNum map "" to null so "not given"
+  // stays distinguishable from "given as 0".
+  const forJid = optNum(opts, "for");
+  const priority = optNum(opts, "priority");
+  const dry = opts["dry"] === true;
+  const margin = optNum(opts, "margin");
+  const cfgOverride = margin === null ? undefined : { margin };
+
+  if (args.length === 0 && forJid === null && priority === null) {
+    // No arguments: show what could be shed, under the current policy.
+    // Override margin if --margin was given; enable for listing even if
+    // the daemon's automatic policy is off, because the operator asked.
+    const candidates = preemptCandidates(db, { ...cfgOverride, enabled: true });
+    const foreigners = foreignHolders(db, { ...cfgOverride, enabled: true });
+    const out = candidates.map((c) => ({ jid: c.jid, kind: c.kind, priority: c.priority, pgid: c.pgid, for_jid: c.forJid, for_priority: c.forPriority, key: c.key, elapsed_s: Math.round(c.elapsedS) }));
+    const foreignOut = foreigners.map((f) => ({ owner: f.ownerId, pid: f.pid, key: f.key, cost: f.cost, acquired_at: f.acquiredAt, elapsed_s: Math.round(f.elapsedS), for_jid: f.forJid, for_priority: f.forPriority }));
+    process.stdout.write(JSON.stringify({ candidates: out, foreign_holders: foreignOut, enabled: cfg.enabled }) + "\n");
+    return;
+  }
+
+  if (priority !== null && args.length === 1) {
+    // Raise a queued job's priority: the demand signal. A queued job with a
+    // higher priority is what makes a preemption candidate appear.
+    const jid = Number(args[0]);
+    const ok = q.setPriority(db, jid, priority);
+    if (!ok) {
+      fail("job " + args[0] + " is not queued or waiting");
+    }
+    process.stdout.write(JSON.stringify({ reprioritized: jid, priority: priority }) + "\n");
+    return;
+  }
+
+  if (args.length === 1) {
+    // Request a running job to be preempted. The daemon will kill its process
+    // group and commit the requeue. The CLI does not kill the group itself,
+    // because the daemon owns the child and killing from a different process
+    // risks a pid-reuse race.
+    const jid = Number(args[0]);
+    const job = q.getJob(db, jid);
+    if (job === null) {
+      fail("no such job: " + args[0]);
+    }
+    if (job.status !== "running") {
+      fail("job " + args[0] + " is not running (status " + job.status + ")");
+    }
+    const reason = forJid === null ? "operator preempt" : "preempted for job " + String(forJid);
+    if (dry) {
+      process.stdout.write(JSON.stringify({ would_preempt: jid, pgid: job.pgid, reason: reason }) + "\n");
+      return;
+    }
+    const ok = q.requestPreempt(db, jid, reason);
+    if (!ok) {
+      fail("job " + args[0] + " could not be preempted (already requested or not running)");
+    }
+    process.stdout.write(JSON.stringify({ preempt_requested: jid, reason: reason, note: "the daemon will stop the process and requeue the job" }) + "\n");
+    return;
+  }
+
+  fail("usage: coordinate preempt [jobId] [--for jobId] [--priority N] [--margin N] [--dry]");
 }
 
 // --- group verbs ----------------------------------------------------------
