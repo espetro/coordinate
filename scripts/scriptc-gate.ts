@@ -44,6 +44,17 @@ function oursDiagnostics(report) {
   return out;
 }
 
+function diagKey(d) {
+  // SC6101 is a file-level summary whose message includes a function count
+  // and list that changes whenever untyped functions are added/removed in
+  // that file. It is not a point diagnostic; its presence in a file is the
+  // meaningful signal. Use code+file only.
+  if (d.code === "SC6101") {
+    return d.code + "|" + d.file;
+  }
+  return d.code + "|" + d.file + "|" + d.message;
+}
+
 function snapshot(report) {
   return {
     entry: ENTRY,
@@ -76,6 +87,17 @@ if (!existsSync(BASELINE)) {
 const before = JSON.parse(readFileSync(BASELINE, "utf8"));
 let failed = false;
 
+// Statement counts move between compiler versions. A baseline written by a
+// different compiler says nothing about the current one, so fail loudly with
+// the version that is running instead of reporting a phantom regression.
+if (now.compilerVersion !== before.compilerVersion) {
+  console.error(
+    `scriptc-gate: compiler version mismatch: baseline is ${before.compilerVersion}, running ${now.compilerVersion}.`,
+  );
+  console.error("  Regenerate the baseline with the CI compiler: scripts/scriptc-gate.ts --update");
+  process.exit(1);
+}
+
 if (now.statementsStatic < before.statementsStatic) {
   console.error(
     `scriptc-gate: static statements dropped ${before.statementsStatic} -> ${now.statementsStatic} ` +
@@ -91,8 +113,13 @@ if (now.statementsDynamic > before.statementsDynamic) {
   failed = true;
 }
 
-const beforeKeys = new Set(before.ourDiagnostics.map((d) => d.code + " " + d.file + ":" + d.line));
-const added = now.ourDiagnostics.filter((d) => !beforeKeys.has(d.code + " " + d.file + ":" + d.line));
+// Diagnostics are keyed by code, file, and message, not by line. A line
+// number moves whenever unrelated code is added above it, and a diagnostic
+// that merely moved is not a regression. Keying on the line made every
+// insertion above an existing diagnostic look like a new one, which is how
+// this gate used to punish ordinary work.
+const beforeKeys = new Set(before.ourDiagnostics.map((d) => diagKey(d)));
+const added = now.ourDiagnostics.filter((d) => !beforeKeys.has(diagKey(d)));
 if (added.length > 0) {
   console.error("scriptc-gate: new lowering diagnostics in our code:");
   for (const d of added) {

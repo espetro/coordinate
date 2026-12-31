@@ -370,7 +370,7 @@ export class BoardClient {
     }
     q.set("limit", String(limit));
     const raw = (await this.call("GET", "/tasks?" + q.toString(), null)) as { tasks?: unknown };
-    const tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
+    const tasks: unknown[] = Array.isArray(raw.tasks) ? (raw.tasks as unknown[]) : [];
     const out: BoardTask[] = [];
     for (const t of tasks) {
       const parsed = parseTask(t);
@@ -478,7 +478,8 @@ function parseTask(raw: unknown): BoardTask | null {
       labels[k] = typeof v === "string" ? v : String(v);
     }
   }
-  const needs = Array.isArray(task["needs"]) ? (task["needs"] as unknown[]).map((n) => String(n)) : [];
+  const rawNeeds: unknown = task["needs"];
+  const needs: string[] = Array.isArray(rawNeeds) ? (rawNeeds as unknown[]).map((n: unknown) => String(n)) : [];
   const text = typeof message["text"] === "string" ? message["text"] : "";
   return {
     id: String(id),
