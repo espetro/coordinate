@@ -265,6 +265,29 @@ test("resolveProvider reads the provider id, command and config", () => {
   }
 });
 
+test("resolveProvider falls back to the conventional adapter binary name", () => {
+  const saved = {
+    id: process.env["COORDINATE_PROVIDER"],
+    cmd: process.env["COORDINATE_PROVIDER_COMMAND"],
+  };
+  process.env["COORDINATE_PROVIDER"] = "acme-issues";
+  delete process.env["COORDINATE_PROVIDER_COMMAND"];
+  try {
+    const resolved = resolveProvider();
+    assert.notEqual(resolved.spec, null);
+    assert.deepEqual(resolved.spec!.command, ["coordinate-provider-acme-issues"]);
+  } finally {
+    if (saved.id === undefined) {
+      delete process.env["COORDINATE_PROVIDER"];
+    } else {
+      process.env["COORDINATE_PROVIDER"] = saved.id;
+    }
+    if (saved.cmd !== undefined) {
+      process.env["COORDINATE_PROVIDER_COMMAND"] = saved.cmd;
+    }
+  }
+});
+
 test("resolveProvider says why a provider is not usable", () => {
   const saved = process.env["COORDINATE_PROVIDER_COMMAND"];
   process.env["COORDINATE_PROVIDER"] = "vercel-board";

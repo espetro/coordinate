@@ -77,8 +77,8 @@ Build Board integration **inside coordinate** with a **vendor-neutral provider s
 - `ProviderSpec`, `ProviderClaim`, `ProviderTask`, `ProviderError`
 - `ProviderClient`: spawns adapter child, NDJSON over stdin/stdout, answers matched by request id, concurrent calls bounded by timeout
 - `parseTask`, `parseClaim`: validate the protocol shape
-- `resolveProvider()`: reads `COORDINATE_PROVIDER`, `COORDINATE_PROVIDER_COMMAND`, `COORDINATE_PROVIDER_CONFIG`; passes `BOARD_*` env through to adapter
-- Known provider table maps `vercel-board` → `coordinate-provider-vercel-board` command (the core holds no vendor logic beyond this name)
+- `resolveProvider()`: reads `COORDINATE_PROVIDER`, `COORDINATE_PROVIDER_COMMAND`, `COORDINATE_PROVIDER_CONFIG`; no vendor env names in core; adapter inherits full process env
+- No known-provider table: convention `coordinate-provider-${id}` works when adapter is on PATH
 
 ### 2. Generic bridge (`src/provider-bridge.ts` renamed from `board-bridge.ts`)
 - `claimOne`: claim from provider, enqueue local job, record provider task with epoch/token/lease

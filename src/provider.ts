@@ -24,7 +24,8 @@ import * as cp from "node:child_process";
 
 // What a provider is: an id, a command to run, and the config it needs.
 export interface ProviderSpec {
-  /** Provider id, e.g. "vercel-board". */
+  /** Provider id. Any name is valid; by convention it matches the adapter
+   *  package, e.g. an adapter installed as coordinate-provider-foo is "foo". */
   id: string;
   /** The command that starts the adapter, e.g. ["node", "/path/to/adapter.mjs"]. */
   command: string[];
@@ -407,10 +408,15 @@ export function parseClaim(raw: unknown): ProviderClaim | null {
 
 // Where the provider comes from.
 //
-// COORDINATE_PROVIDER names the provider, and COORDINATE_PROVIDER_CONFIG is
-// its JSON config. The command that starts the adapter comes from
-// COORDINATE_PROVIDER_COMMAND (a JSON array) or the provider's own default,
-// which the provider registry holds.
+// COORDINATE_PROVIDER names the provider, COORDINATE_PROVIDER_COMMAND is the
+// JSON-array command that starts the adapter, and COORDINATE_PROVIDER_CONFIG
+// is its JSON config (an opaque object the core never reads).
+//
+// The core holds no vendor logic: no table of known providers, no vendor
+// names, no vendor environment. An adapter is any command that speaks the
+// protocol; its own configuration reaches it through the process environment
+// it inherits, so vendor-specific variables (a board URL, a Linear token)
+// never need to be named here.
 //
 // With no provider named, coordinate works exactly as it did before the
 // provider surface existed: no external work, no provider tables, no change
@@ -419,28 +425,6 @@ export interface ProviderResolution {
   spec: ProviderSpec | null;
   reason: string | null;
 }
-
-// The command each known provider starts with. The core holds no vendor
-// logic: it holds the name of the command that speaks the protocol, and the
-// adapter holds everything else.
-const PROVIDER_COMMANDS: Record<string, string[]> = {
-  "vercel-board": ["coordinate-provider-vercel-board"],
-};
-
-// The config each known provider needs to reach its own service. The vendor
-// details stay here in the core's provider table, not spread through the
-// daemon and the CLI.
-export interface ProviderDefaults {
-  env: Record<string, string>;
-  config: Record<string, unknown>;
-}
-
-const PROVIDER_DEFAULTS: Record<string, ProviderDefaults> = {
-  "vercel-board": {
-    env: {},
-    config: {},
-  },
-};
 
 export function resolveProvider(): ProviderResolution {
   const id = process.env["COORDINATE_PROVIDER"];
@@ -460,8 +444,9 @@ export function resolveProvider(): ProviderResolution {
       return { spec: null, reason: "COORDINATE_PROVIDER_COMMAND is not a JSON array" };
     }
   } else {
-    const known = PROVIDER_COMMANDS[trimmed];
-    command = known === undefined ? [] : known.slice();
+    // No explicit command: try the conventional adapter binary name. A shell
+    // that installs the adapter on PATH needs no further configuration.
+    command = ["coordinate-provider-" + trimmed];
   }
   if (command.length === 0) {
     return { spec: null, reason: "no command for the provider " + trimmed + " (set COORDINATE_PROVIDER_COMMAND)" };
@@ -478,33 +463,10 @@ export function resolveProvider(): ProviderResolution {
       return { spec: null, reason: "COORDINATE_PROVIDER_CONFIG is not a JSON object" };
     }
   }
-  const defaults = PROVIDER_DEFAULTS[trimmed];
-  if (defaults !== undefined) {
-    config = { ...defaults.config, ...config };
-  }
-  const env: Record<string, string> = {};
-  if (defaults !== undefined) {
-    for (const k of Object.keys(defaults.env)) {
-      env[k] = defaults.env[k];
-    }
-  }
-  // The adapter's own environment is passed through: BOARD_URL and
-  // BOARD_TOKEN are the vendor's names, and the vendor reads them.
-  for (const k of Object.keys(process.env)) {
-    if (k.startsWith("BOARD_")) {
-      const v = process.env[k];
-      if (v !== undefined) {
-        env[k] = v;
-      }
-    }
-  }
+  // The adapter inherits the parent environment (see ProviderClient.start),
+  // so vendor-specific variables reach it without the core naming them.
   return {
-    spec: { id: trimmed, command: command, env: env, config: config },
+    spec: { id: trimmed, command: command, env: {}, config: config },
     reason: null,
   };
-}
-
-// The providers this build knows.
-export function knownProviders(): string[] {
-  return Object.keys(PROVIDER_COMMANDS);
 }
