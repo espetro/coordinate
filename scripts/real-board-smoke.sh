@@ -71,16 +71,16 @@ CLAIMED_TASK=""
 JID=""
 for i in {1..90}; do
   TASK_JSON="$("$BIN" provider tasks 2>/dev/null || true)"
-  CLAIMED_TASK="$(printf '%s' "$TASK_JSON" | /usr/bin/python3 -c '
-import json,sys
-try:
-    rows = [json.loads(l) for l in sys.stdin.read().split("\n") if l.strip()]
-except Exception:
-    rows = []
-for r in rows:
-    if r.get("state") == "running" or r.get("state") == "claimed":
-        print(r.get("task", ""))
-        break
+  CLAIMED_TASK="$(printf '%s' "$TASK_JSON" | node -e '
+const data = require("fs").readFileSync(0, "utf-8").trim();
+if (!data) process.exit(0);
+const rows = data.split("\n").map(l => l.trim()).filter(Boolean).map(l => JSON.parse(l));
+for (const r of rows) {
+  if (r.state === "running" || r.state === "claimed") {
+    console.log(r.task || "");
+    break;
+  }
+}
 ' 2>/dev/null || true)"
   if [ -n "$CLAIMED_TASK" ]; then break; fi
   sleep 1
@@ -90,14 +90,18 @@ done
 step "the job runs and the claim settles"
 STATE=""
 for i in {1..90}; do
-  STATE="$("$BIN" provider tasks | /usr/bin/python3 -c '
-import json,sys
-rows = [json.loads(l) for l in sys.stdin.read().split("\n") if l.strip()]
-for r in rows:
-    if r.get("task") == "'"$CLAIMED_TASK"'":
-        print(r.get("state", ""))
-        break
-' 2>/dev/null || true)"
+  STATE="$("$BIN" provider tasks | node -e '
+const claimedTask = process.argv[1];
+const data = require("fs").readFileSync(0, "utf-8").trim();
+if (!data) process.exit(0);
+const rows = data.split("\n").map(l => l.trim()).filter(Boolean).map(l => JSON.parse(l));
+for (const r of rows) {
+  if (r.task === claimedTask) {
+    console.log(r.state || "");
+    break;
+  }
+}
+' "$CLAIMED_TASK" 2>/dev/null || true)"
   if [ "$STATE" = "completed" ] || [ "$STATE" = "failed" ] || [ "$STATE" = "claim_lost" ]; then break; fi
   sleep 1
 done

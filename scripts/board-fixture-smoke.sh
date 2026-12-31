@@ -53,8 +53,8 @@ echo "$OUT" | grep -q '"provider":"vercel-board"'
 step "provider claim takes a ready task"
 CLAIM_OUT="$("$BIN" provider claim)"
 echo "$CLAIM_OUT" | grep -q '"claimed":true'
-JID="$(echo "$CLAIM_OUT" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["job"])')"
-TASK_ID="$(echo "$CLAIM_OUT" | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["task"])')"
+JID="$(echo "$CLAIM_OUT" | node -e 'const d=require("fs").readFileSync(0,"utf-8").trim(); if(!d)process.exit(1); console.log(JSON.parse(d).job)')"
+TASK_ID="$(echo "$CLAIM_OUT" | node -e 'const d=require("fs").readFileSync(0,"utf-8").trim(); if(!d)process.exit(1); console.log(JSON.parse(d).task)')"
 [ -n "$JID" ] && [ "$JID" != "null" ] || { echo "fixture-smoke: provider claim must return job id" >&2; exit 1; }
 [ -n "$TASK_ID" ] && [ "$TASK_ID" != "null" ] || { echo "fixture-smoke: provider claim must return task id" >&2; exit 1; }
 

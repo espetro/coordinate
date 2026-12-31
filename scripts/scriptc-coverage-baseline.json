@@ -1,9 +1,9 @@
 {
   "entry": "src/main-elf.ts",
   "compilerVersion": "0.6.1",
-  "statementsTotal": 19530,
-  "statementsStatic": 19518,
-  "statementsDynamic": 4476,
+  "statementsTotal": 19514,
+  "statementsStatic": 19502,
+  "statementsDynamic": 4474,
   "percentStatic": 99,
   "ourDiagnostics": [
     {

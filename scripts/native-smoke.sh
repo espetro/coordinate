@@ -61,7 +61,7 @@ step "events with no filter and with --job 0 (numeric option)"
 "$BIN" events --job 0 >/dev/null
 
 step "lease acquire/release (required positional)"
-GRANT="$("$BIN" lease acquire tool:smoke --cost 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["grant_id"])')"
+GRANT="$("$BIN" lease acquire tool:smoke --cost 1 | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf-8")).grant_id)')"
 "$BIN" lease release "$GRANT" >/dev/null
 
 step "lease list/waits (group verbs, no positionals)"
@@ -105,7 +105,7 @@ step "daemon restart hands off"
 DAEMON_PID=$!
 sleep 2
 RESTART_JSON="$("$BIN" daemon restart)"
-NEW_PID="$(printf '%s' "$RESTART_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["newPid"])')"
+NEW_PID="$(printf '%s' "$RESTART_JSON" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf-8")).newPid)')"
 sleep 2
 "$BIN" health | grep -q "daemon up"
 # The replacement daemon pid came from the restart record we just parsed.
