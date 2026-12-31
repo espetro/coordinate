@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the scriptc binaries. Needs deps installed (pnpm install) and scriptc 0.5.2 on PATH.
+# Build the scriptc binaries. Needs deps installed (pnpm install) and scriptc 0.6.1 on PATH.
 # usage: build-bin.sh [outdir]
 # Linux binaries build natively; macOS binaries cross-compile with zig
 # (SCRIPTC_TARGET, @scriptc/runtime-darwin-arm64 dev dependency) and are not

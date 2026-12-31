@@ -190,14 +190,14 @@ importers:
         specifier: 0.10.1
         version: 0.10.1
       '@scriptc/runtime-darwin-arm64':
-        specifier: 0.5.2
-        version: 0.5.2
+        specifier: 0.6.1
+        version: 0.6.1
       '@scriptc/runtime-darwin-x64':
-        specifier: 0.5.2
-        version: 0.5.2
+        specifier: 0.6.1
+        version: 0.6.1
       '@scriptc/runtime-win32-x64-msvc':
-        specifier: 0.5.2
-        version: 0.5.2
+        specifier: 0.6.1
+        version: 0.6.1
       '@types/node':
         specifier: 24.0.0
         version: 24.0.0
@@ -836,14 +836,14 @@ packages:
     resolution: {integrity: sha512-pOr5+q1fLYKwFN3LAJuGZEnfXDcQ73zqgDHMtGy+K+uIoUqyY+6MeDCWFwfu+4EFuq76I5EPFofoNAI+Bmmq4A==}
     engines: {node: '>=22.13'}
 
-  '@scriptc/runtime-darwin-arm64@0.5.2':
-    resolution: {integrity: sha512-NvfkDbpE+KdNS2MErWlOBjbkYvhJKJQcVliqrIvb5yiLSxuA+7c+iNxWRv9wjHK7L0NpxsmMYCnxAsLoOSVj0Q==}
+  '@scriptc/runtime-darwin-arm64@0.6.1':
+    resolution: {integrity: sha512-5rqOgNEQWlkEFq5/6Ge0ehekHvJ3O+Z31tDKX5eD4Pc73NHDm48pdf4ZVgOe42hh4FUXEIt34g280kduPg2s9w==}
 
-  '@scriptc/runtime-darwin-x64@0.5.2':
-    resolution: {integrity: sha512-FtVKlxH916G3/uc6ok49C7QMQMfapfmuUedv9pVYCmEOU1fFnTgWWVAPbnMp2XpO9gHQoPc/0tBYYuDvYJhEHw==}
+  '@scriptc/runtime-darwin-x64@0.6.1':
+    resolution: {integrity: sha512-FNPW6Rv1QGNSqQxzhaxDjBH5kR3C9qRAH2qdbF8aD9leZOvN4jLjuWbydi2A17CvGN23t+J64WZTEOPiPAkFJw==}
 
-  '@scriptc/runtime-win32-x64-msvc@0.5.2':
-    resolution: {integrity: sha512-hd4w7/gQGf84aY9LS5AvAxB0ZcLyIXmGmlorFJRwRl0/zEXqTVSmr24mEnp09DAPvoRo+DWt7SvEoMksXOQ+lw==}
+  '@scriptc/runtime-win32-x64-msvc@0.6.1':
+    resolution: {integrity: sha512-bXqdVcAp2IdtwwZPAbVItXRmFvFP/OKI/+4KnDJ7FmqLmDTLE30P9THFcKno/A6K2HCFn58pW8zfwbVf+YGG0Q==}
 
   '@types/node@24.0.0':
     resolution: {integrity: sha512-yZQa2zm87aRVcqDyH5+4Hv9KYgSdgwX1rFnGvpbzMaC7YAljmhBET93TPiTd3ObwTL+gSpIzPKg5BqVxdCvxKg==}
@@ -1709,11 +1709,11 @@ snapshots:
 
   '@pnpm/deps.graph-sequencer@1100.0.1': {}
 
-  '@scriptc/runtime-darwin-arm64@0.5.2': {}
+  '@scriptc/runtime-darwin-arm64@0.6.1': {}
 
-  '@scriptc/runtime-darwin-x64@0.5.2': {}
+  '@scriptc/runtime-darwin-x64@0.6.1': {}
 
-  '@scriptc/runtime-win32-x64-msvc@0.5.2': {}
+  '@scriptc/runtime-win32-x64-msvc@0.6.1': {}
 
   '@types/node@24.0.0':
     dependencies:

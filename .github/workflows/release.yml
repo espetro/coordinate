@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 env:
-  SCRIPTC_VERSION: "0.5.2"
+  SCRIPTC_VERSION: "0.6.1"
 
 jobs:
   # Defense in depth against the client-side gate in scripts/release-tag.ts:
@@ -185,8 +185,8 @@ jobs:
           node-version: 24
       - name: Install pnpm
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
-      - name: Install scriptc 0.5.2
-        run: npm install -g scriptc@0.5.2
+      - name: Install scriptc ${{ env.SCRIPTC_VERSION }}
+        run: npm install -g scriptc@${{ env.SCRIPTC_VERSION }}
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build the SQLite static archive for the ELF link
