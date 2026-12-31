@@ -9,7 +9,7 @@
     "build:bin": "sh scripts/build-bin.sh",
     "docs:build": "node scripts/build-site.ts",
     "docs:validate": "pnpm -C docs exec docmd validate",
-    "test": "sh scripts/build-sqlite-shared.sh && node --test",
+    "test": "sh scripts/build-sqlite-shared.sh && pnpm --filter coordinate-provider-vercel-board build && node --test",
     "changeset": "changeset",
     "version-packages": "changeset version",
     "release:tag": "node scripts/release-tag.ts",

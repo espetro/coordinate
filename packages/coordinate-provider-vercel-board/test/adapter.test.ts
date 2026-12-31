@@ -13,6 +13,16 @@ import { startFixture } from "./fixture.ts";
 const ROOT = path.resolve(import.meta.dirname, "..");
 const ADAPTER = path.join(ROOT, "dist", "adapter.js");
 
+// The adapter is spawned as a compiled file, so the build has to exist before
+// the tests run. Without this check a missing build looks like a hung adapter:
+// the child dies on startup, every request waits out its timeout, and the
+// suite takes minutes to fail instead of failing at once.
+if (!fs.existsSync(ADAPTER)) {
+  throw new Error(
+    "the adapter is not built at " + ADAPTER + "; build it with: pnpm -C packages/coordinate-provider-vercel-board build",
+  );
+}
+
 function envWithFixture(fixtureUrl: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -49,6 +59,11 @@ async function runAdapterRequest(
       }
     };
     adapter.stdout?.on("data", onData);
+    adapter.once("exit", (code: number | null) => {
+      clearTimeout(timeout);
+      adapter.stdout?.off("data", onData);
+      reject(new Error("the adapter exited (code " + String(code) + ") before answering"));
+    });
     adapter.stdin?.write(req);
   });
 }

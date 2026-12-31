@@ -28,8 +28,15 @@ jobs:
         run: corepack enable && corepack prepare pnpm@12.16.1 --activate
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      # The root `node --test` discovers the adapter's tests too, and they spawn
+      # the compiled adapter. Without the build they hang until the job times
+      # out instead of failing: the child dies on startup and every request
+      # waits out its timeout.
+      - name: Build the provider adapter
+        run: pnpm --filter coordinate-provider-vercel-board build
       - name: Test
         run: pnpm test
+        timeout-minutes: 15
 
   lint:
     name: oxlint
