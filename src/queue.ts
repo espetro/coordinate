@@ -216,11 +216,12 @@ export const SCHEMA = [
 )`,
   `CREATE INDEX IF NOT EXISTS idx_mailbox_owner ON mailbox(owner_id, state, deliver_at)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_dedupe ON mailbox(dedupe_key) WHERE dedupe_key IS NOT NULL`,
-  // The board link: a job that came from a board task carries the task's id and
-  // the claim that owns it. The epoch and token are what every settlement
-  // write must carry, so a holder whose lease ran out cannot settle a task
-  // another agent took. The token is the board's secret; it is never printed.
-  `CREATE TABLE IF NOT EXISTS board_tasks(
+  // The provider link: a job that came from a provider task carries the task's
+  // id and the claim that owns it. The epoch and token are what every
+  // settlement write must carry, so a holder whose lease ran out cannot settle
+  // a task another holder took. The token is the provider's secret; it is never
+  // printed.
+  `CREATE TABLE IF NOT EXISTS provider_tasks(
   task_id TEXT PRIMARY KEY,
   channel TEXT NOT NULL,
   epoch INTEGER NOT NULL,
@@ -231,11 +232,11 @@ export const SCHEMA = [
   settled_at REAL,
   outcome TEXT
 )`,
-  `CREATE INDEX IF NOT EXISTS idx_board_tasks_state ON board_tasks(state, claimed_at)`,
-  // The outbox: what coordinate owes the board and could not deliver yet. A
-  // board that is down must not stop the queue, so the events wait here and
+  `CREATE INDEX IF NOT EXISTS idx_provider_tasks_state ON provider_tasks(state, claimed_at)`,
+  // The outbox: what coordinate owes the provider and could not deliver yet. A
+  // provider that is down must not stop the queue, so the events wait here and
   // are replayed when it comes back.
-  `CREATE TABLE IF NOT EXISTS board_outbox(
+  `CREATE TABLE IF NOT EXISTS provider_outbox(
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL CHECK(kind IN ('complete','fail','release','renew')),
   task_id TEXT NOT NULL,
@@ -247,7 +248,7 @@ export const SCHEMA = [
   created_at REAL NOT NULL,
   sent_at REAL
 )`,
-  `CREATE INDEX IF NOT EXISTS idx_board_outbox_pending ON board_outbox(sent_at, next_attempt_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_provider_outbox_pending ON provider_outbox(sent_at, next_attempt_at)`,
 ];
 
 // Statement lifecycle: every prepareRaw is tracked for the life of the
@@ -664,10 +665,10 @@ export interface Payload {
   agent?: string | null;
   prompt?: string | null;
   registry?: string | null;
-  // The board task this job came from, when it came from one. The link is
-  // what makes the work traceable across devices: the board's task id names
+  // The provider task this job came from, when it came from one. The link is
+  // what makes the work traceable across devices: the provider's task id names
   // the same work the local job runs.
-  board_task?: string | null;
+  provider_task?: string | null;
 }
 
 export function slotKeys(payload: Payload): string[] {
@@ -1530,9 +1531,9 @@ export function setProc(db: Database, jid: number, owner: string, pgid: number):
   qRun(db, "UPDATE jobs SET pgid=? WHERE id=? AND status='running' AND lease_owner=?", [pgid, jid, owner]);
 }
 
-// --- board tasks and the outbox ---
+// --- provider tasks and the outbox ---
 
-export interface BoardTaskRow {
+export interface ProviderTaskRow {
   task_id: string;
   channel: string;
   epoch: number;
@@ -1544,10 +1545,10 @@ export interface BoardTaskRow {
   outcome: string | null;
 }
 
-// Remember the board claim that owns a task. The token is the board's secret:
-// it is stored here so a settlement write can carry it, and it never leaves
-// this machine.
-export function recordBoardTask(
+// Remember the provider claim that owns a task. The token is the provider's
+// secret: it is stored here so a settlement write can carry it, and it never
+// leaves this machine.
+export function recordProviderTask(
   db: Database,
   taskId: string,
   channel: string,
@@ -1558,28 +1559,28 @@ export function recordBoardTask(
   const now = Date.now() / 1000;
   qRun(
     db,
-    "INSERT INTO board_tasks(task_id,channel,epoch,token,lease_until,state,claimed_at) VALUES(?,?,?,?,?,'claimed',?) " +
+    "INSERT INTO provider_tasks(task_id,channel,epoch,token,lease_until,state,claimed_at) VALUES(?,?,?,?,?,'claimed',?) " +
       "ON CONFLICT(task_id) DO UPDATE SET channel=excluded.channel, epoch=excluded.epoch, token=excluded.token, " +
       "lease_until=excluded.lease_until, state='claimed', claimed_at=excluded.claimed_at, settled_at=NULL, outcome=NULL",
     [taskId, channel, epoch, token, leaseUntil, now],
   );
 }
 
-export function getBoardTask(db: Database, taskId: string): BoardTaskRow | null {
-  return qOne(db, "SELECT * FROM board_tasks WHERE task_id=?", [taskId]) as BoardTaskRow | null;
+export function getProviderTask(db: Database, taskId: string): ProviderTaskRow | null {
+  return qOne(db, "SELECT * FROM provider_tasks WHERE task_id=?", [taskId]) as ProviderTaskRow | null;
 }
 
-export function listBoardTasks(db: Database, state: string | null): BoardTaskRow[] {
+export function listProviderTasks(db: Database, state: string | null): ProviderTaskRow[] {
   if (state === null) {
-    return qAll(db, "SELECT * FROM board_tasks ORDER BY claimed_at DESC", []) as BoardTaskRow[];
+    return qAll(db, "SELECT * FROM provider_tasks ORDER BY claimed_at DESC", []) as ProviderTaskRow[];
   }
-  return qAll(db, "SELECT * FROM board_tasks WHERE state=? ORDER BY claimed_at DESC", [state]) as BoardTaskRow[];
+  return qAll(db, "SELECT * FROM provider_tasks WHERE state=? ORDER BY claimed_at DESC", [state]) as ProviderTaskRow[];
 }
 
 // Move a task to its settled state. The epoch must match: a holder whose lease
 // ran out and whose task was taken over must not be able to mark it done.
-export function settleBoardTask(db: Database, taskId: string, epoch: number, state: string, outcome: string | null): boolean {
-  const cur = qRun(db, "UPDATE board_tasks SET state=?, settled_at=?, outcome=? WHERE task_id=? AND epoch=? AND state='claimed'", [
+export function settleProviderTask(db: Database, taskId: string, epoch: number, state: string, outcome: string | null): boolean {
+  const cur = qRun(db, "UPDATE provider_tasks SET state=?, settled_at=?, outcome=? WHERE task_id=? AND epoch=? AND state='claimed'", [
     state,
     Date.now() / 1000,
     outcome,
@@ -1591,8 +1592,8 @@ export function settleBoardTask(db: Database, taskId: string, epoch: number, sta
 
 // Extend a claim's recorded lease, so the row says how long coordinate may
 // keep working on the task.
-export function renewBoardTask(db: Database, taskId: string, epoch: number, leaseUntil: string): boolean {
-  const cur = qRun(db, "UPDATE board_tasks SET lease_until=? WHERE task_id=? AND epoch=? AND state='claimed'", [leaseUntil, taskId, epoch]);
+export function renewProviderTask(db: Database, taskId: string, epoch: number, leaseUntil: string): boolean {
+  const cur = qRun(db, "UPDATE provider_tasks SET lease_until=? WHERE task_id=? AND epoch=? AND state='claimed'", [leaseUntil, taskId, epoch]);
   return cur.changes > 0;
 }
 
@@ -1609,11 +1610,11 @@ export interface OutboxRow {
   sent_at: number | null;
 }
 
-// Queue a write for the board. The board being down must not stop the queue,
-// so the write waits here and is replayed.
+// Queue a write for the provider. The provider being down must not stop the
+// queue, so the write waits here and is replayed.
 export function enqueueOutbox(db: Database, kind: string, taskId: string, epoch: number, token: string, payload: Record<string, unknown>): number {
   const now = Date.now() / 1000;
-  const r = qRun(db, "INSERT INTO board_outbox(kind,task_id,epoch,token,payload,next_attempt_at,created_at) VALUES(?,?,?,?,?,?,?)", [
+  const r = qRun(db, "INSERT INTO provider_outbox(kind,task_id,epoch,token,payload,next_attempt_at,created_at) VALUES(?,?,?,?,?,?,?)", [
     kind,
     taskId,
     epoch,
@@ -1625,34 +1626,34 @@ export function enqueueOutbox(db: Database, kind: string, taskId: string, epoch:
   return Number(r.lastInsertRowid);
 }
 
-// The writes the board still owes, oldest first.
+// The writes the provider still owes, oldest first.
 export function pendingOutbox(db: Database, limit: number): OutboxRow[] {
   const now = Date.now() / 1000;
-  return qAll(db, "SELECT * FROM board_outbox WHERE sent_at IS NULL AND next_attempt_at<=? ORDER BY id LIMIT ?", [now, limit]) as OutboxRow[];
+  return qAll(db, "SELECT * FROM provider_outbox WHERE sent_at IS NULL AND next_attempt_at<=? ORDER BY id LIMIT ?", [now, limit]) as OutboxRow[];
 }
 
 // Mark a write delivered.
 export function markOutboxSent(db: Database, id: number): void {
-  qRun(db, "UPDATE board_outbox SET sent_at=? WHERE id=?", [Date.now() / 1000, id]);
+  qRun(db, "UPDATE provider_outbox SET sent_at=? WHERE id=?", [Date.now() / 1000, id]);
 }
 
 // A write that failed waits longer before it is tried again, with a cap so a
 // permanently bad write does not spin.
 export function backoffOutbox(db: Database, id: number): void {
-  const row = qOne(db, "SELECT attempts FROM board_outbox WHERE id=?", [id]) as { attempts: number } | null;
+  const row = qOne(db, "SELECT attempts FROM provider_outbox WHERE id=?", [id]) as { attempts: number } | null;
   const attempts = row === null ? 1 : row.attempts + 1;
   const delay = Math.min(300, 2 ** Math.min(attempts, 8));
-  qRun(db, "UPDATE board_outbox SET attempts=?, next_attempt_at=? WHERE id=?", [attempts, Date.now() / 1000 + delay, id]);
+  qRun(db, "UPDATE provider_outbox SET attempts=?, next_attempt_at=? WHERE id=?", [attempts, Date.now() / 1000 + delay, id]);
 }
 
-// Drop a settled write that the board refused because the claim was over:
+// Drop a settled write that the provider refused because the claim was over:
 // replaying it would only fail again, and the task moved on.
 export function dropOutbox(db: Database, id: number): void {
-  qRun(db, "DELETE FROM board_outbox WHERE id=?", [id]);
+  qRun(db, "DELETE FROM provider_outbox WHERE id=?", [id]);
 }
 
 export function countOutbox(db: Database): number {
-  const row = qOne(db, "SELECT COUNT(*) AS c FROM board_outbox WHERE sent_at IS NULL", []) as { c: number } | null;
+  const row = qOne(db, "SELECT COUNT(*) AS c FROM provider_outbox WHERE sent_at IS NULL", []) as { c: number } | null;
   return row === null ? 0 : row.c;
 }
 

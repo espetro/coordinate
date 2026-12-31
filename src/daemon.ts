@@ -19,9 +19,9 @@ import { ConfigError, observabilityFull, slotLimit, validateConfig } from "./con
 import { matchToolClass, projectKey, shlexSplit, toolSlotKey, which } from "./toolclass.ts";
 import * as up from "./upgrade.ts";
 import { classify, driftRows, listProcs } from "./audit.ts";
-import { BoardClient, resolveBoardConfig } from "./board.ts";
-import { claimOne, settleTask, renewTask, replayOutbox, heldClaims, heldClaimCount, settledProof, sanitizedConfig, renewBeforeS, DEFAULT_BRIDGE } from "./board-bridge.ts";
-import type { BridgeStats } from "./board-bridge.ts";
+import { ProviderClient, resolveProvider } from "./provider.ts";
+import { claimOne, settleTask, renewTask, replayOutbox, heldClaims, heldClaimCount, settledProof, sanitizedConfig, renewBeforeS, DEFAULT_BRIDGE } from "./provider-bridge.ts";
+import type { ProviderBridgeStats } from "./provider-bridge.ts";
 // Effect v4 for the daemon's async machinery: the claim loop, the backoff
 // sleep, the stop contract and the singleton-takeover probe. Deep module paths
 // keep the static build small (each Effect module compiles on its own) and the
@@ -441,30 +441,34 @@ export async function run(): Promise<void> {
     }
   };
 
-  // Board bridge state, if a board is configured. Null means no board: the
-  // daemon works exactly as before. The bridge holds the client and the
-  // bridge-level stats; the claim loop below adds board work to the turn.
-  const boardResolution = resolveBoardConfig();
-  const boardClient = boardResolution.config === null ? null : new BoardClient(boardResolution.config, BoardClient.defaultTimeoutMs());
-  const boardCfg = sanitizedConfig({
-    channel: process.env["COORDINATE_BOARD_CHANNEL"] ?? process.env["BOARD_CHANNEL"] ?? DEFAULT_BRIDGE.channel,
+  // Provider bridge state, if a provider is configured. Null means no
+  // provider: the daemon works exactly as before. The bridge holds the client
+  // and the bridge-level stats; the claim loop below adds provider work to the
+  // turn.
+  const providerResolution = resolveProvider();
+  if (providerResolution.reason !== null) {
+    process.stderr.write("coordinate: provider not usable: " + providerResolution.reason + "\n");
+  }
+  const providerClient = providerResolution.spec === null ? null : new ProviderClient(providerResolution.spec);
+  const providerCfg = sanitizedConfig({
+    scope: process.env["COORDINATE_PROVIDER_SCOPE"] ?? DEFAULT_BRIDGE.scope,
     labels: {},
-    leaseS: Number(process.env["COORDINATE_BOARD_LEASE"] ?? process.env["BOARD_LEASE"] ?? DEFAULT_BRIDGE.leaseS),
-    waitS: Number(process.env["COORDINATE_BOARD_WAIT"] ?? process.env["BOARD_WAIT"] ?? DEFAULT_BRIDGE.waitS),
+    leaseS: Number(process.env["COORDINATE_PROVIDER_LEASE"] ?? DEFAULT_BRIDGE.leaseS),
+    waitS: Number(process.env["COORDINATE_PROVIDER_WAIT"] ?? DEFAULT_BRIDGE.waitS),
     pollS: DEFAULT_BRIDGE.pollS,
     cwd: null,
     lane: null,
   });
-  const boardStats: BridgeStats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null };
-  let lastBoardClaim = 0.0;
-  let lastBoardRenew = 0.0;
-  let lastBoardFlush = 0.0;
-  // The board's work happens on its own fiber, never inside the local claim
-  // loop. A board that is slow or down must never stall local admission: the
-  // local turn has to keep claiming jobs while the board round trip waits.
-  // The fiber is the only writer of the board tables' network-facing state
+  const providerStats: ProviderBridgeStats = { claimed: 0, settled: 0, claimLost: 0, outboxPending: 0, lastError: null };
+  let lastProviderClaim = 0.0;
+  let lastProviderRenew = 0.0;
+  let lastProviderFlush = 0.0;
+  // The provider's work happens on its own fiber, never inside the local claim
+  // loop. A provider that is slow or down must never stall local admission: the
+  // local turn has to keep claiming jobs while the provider round trip waits.
+  // The fiber is the only writer of the provider tables' network-facing state
   // (claim, renew, settle, replay); the local turn only reads them.
-  let boardBusy = false;
+  let providerBusy = false;
 
   // One turn of the claim loop: reap the timed out, settle the finished jobs,
   // heartbeat the leases, then claim and spawn up to the machine cap.
@@ -632,39 +636,39 @@ export async function run(): Promise<void> {
     return busy;
   };
 
-// One board turn: claim one task, renew due leases, settle finished jobs,
+// One provider turn: claim one task, renew due leases, settle finished jobs,
 // flush the outbox. Runs in its own loop, never inside the local claim loop,
-// so a slow or dead board cannot stall local admission. Every network call
-// is awaited here; the local loop only reads the board tables this writes.
-async function boardTick(): Promise<boolean> {
-  if (boardClient === null) {
+// so a slow or dead provider cannot stall local admission. Every provider call
+// is awaited here; the local loop only reads the provider tables this writes.
+async function providerTick(): Promise<boolean> {
+  if (providerClient === null) {
     return false;
   }
   let busy = false;
   const now = Date.now() / 1000;
 
   // 1. Claim one task per turn (rate-limited by pollS), and never hold more
-  //    than the machine can run: a busy device must not hoard board leases.
-  if (now - lastBoardClaim >= boardCfg.pollS && heldClaimCount(db) < q.machineCap(db)) {
+  //    than the machine can run: a busy device must not hoard provider leases.
+  if (now - lastProviderClaim >= providerCfg.pollS && heldClaimCount(db) < q.machineCap(db)) {
     try {
-      const jid = await claimOne(db, boardClient, boardCfg, boardStats);
+      const jid = await claimOne(db, providerClient, providerCfg, providerStats);
       if (jid !== null) {
         busy = true;
       }
     } catch {
-      // A board failure is not the daemon's failure: try again next tick.
+      // A provider failure is not the daemon's failure: try again next tick.
     }
-    lastBoardClaim = now;
+    lastProviderClaim = now;
   }
 
-  // 2. Renew board claims for jobs whose lease is due. A queued job holds a
-  //    board lease too, so it is renewed as well: otherwise the board hands
-  //    the task to another agent while this machine still has it queued.
-  if (now - lastBoardRenew >= renewBeforeS(boardCfg)) {
+  // 2. Renew provider claims for jobs whose lease is due. A queued job holds a
+  //    provider lease too, so it is renewed as well: otherwise the provider
+  //    hands the task to another holder while this machine still has it queued.
+  if (now - lastProviderRenew >= renewBeforeS(providerCfg)) {
     for (const held of heldClaims(db)) {
       let result: "renewed" | "lost" | "unreachable" = "unreachable";
       try {
-        result = await renewTask(db, boardClient, held.taskId, held.epoch, held.token, boardCfg.leaseS);
+        result = await renewTask(db, providerClient, held.taskId, held.epoch, held.token, providerCfg.leaseS);
       } catch {
         result = "unreachable";
       }
@@ -672,12 +676,12 @@ async function boardTick(): Promise<boolean> {
         continue;
       }
       if (result !== "lost") {
-        // The board is unreachable or the write failed for another reason.
-        // Do NOT stop the work: the board may simply be down. The next tick
+        // The provider is unreachable or the write failed for another reason.
+        // Do NOT stop the work: the provider may simply be down. The next tick
         // tries again.
         continue;
       }
-      // The claim is definitively over: the board gave the task away. This
+      // The claim is definitively over: the provider gave the task away. This
       // machine can no longer report the work as its own, so it stops.
       const runningIdx = running.findIndex((r) => r.jid === held.jid);
       if (runningIdx !== -1) {
@@ -690,72 +694,72 @@ async function boardTick(): Promise<boolean> {
         runningAcp.splice(acpIdx, 1);
       }
       if (held.status === "running") {
-        q.finalizeTimedOut(db, held.jid, "board claim lost");
+        q.finalizeTimedOut(db, held.jid, "provider claim lost");
       } else {
         q.cancel(db, held.jid);
       }
       busy = true;
     }
-    lastBoardRenew = now;
+    lastProviderRenew = now;
   }
 
-  // 3. Settle board tasks for jobs that have finished (terminal state).
-  //    A finished job whose board task is still claimed owes the board a
-  //    report. The epoch and token fence the write, so a task the board has
+  // 3. Settle provider tasks for jobs that have finished (terminal state).
+  //    A finished job whose provider task is still claimed owes the provider a
+  //    report. The epoch and token fence the write, so a task the provider has
   //    since given away refuses it and is recorded as claim_lost instead.
-  const finishedWithBoard = q.qAll(
+  const finishedWithProvider = q.qAll(
     db,
     "SELECT j.id AS jid, j.status AS status, b.task_id AS task_id, b.epoch AS epoch, b.token AS token " +
-      "FROM jobs j JOIN board_tasks b ON b.task_id = json_extract(j.payload, '$.board_task') " +
+      "FROM jobs j JOIN provider_tasks b ON b.task_id = json_extract(j.payload, '$.provider_task') " +
       "WHERE j.status IN ('done','failed','dead','timed_out') AND b.state='claimed'",
     [],
   ) as { jid: number; status: string; task_id: string; epoch: number; token: string }[];
-  for (const row of finishedWithBoard) {
+  for (const row of finishedWithProvider) {
     const ok = row.status === "done";
     const outcome = q.qOne(db, "SELECT outcome FROM jobs WHERE id=?", [row.jid]) as { outcome: string | null } | null;
     const text = outcome?.outcome ?? (ok ? "completed" : "failed");
     try {
-      await settleTask(db, boardClient, row.task_id, row.epoch, row.token, ok, text.slice(0, 1000), boardStats);
+      await settleTask(db, providerClient, row.task_id, row.epoch, row.token, ok, text.slice(0, 1000), providerStats);
     } catch {
       // The bridge itself never throws, but a bug in it must not kill the loop.
     }
     busy = true;
   }
 
-  // 4. Flush the outbox (replay writes the board could not take).
-  if (now - lastBoardFlush >= 30) {
+  // 4. Flush the outbox (replay writes the provider could not take).
+  if (now - lastProviderFlush >= 30) {
     try {
-      const sent = await replayOutbox(db, boardClient, boardStats);
+      const sent = await replayOutbox(db, providerClient, providerStats);
       if (sent > 0) {
         busy = true;
       }
     } catch {
       // ignore
     }
-    lastBoardFlush = now;
+    lastProviderFlush = now;
   }
 
   return busy;
 }
 
-// The board loop: one turn every boardCfg.pollS seconds, independent of the
-// local claim loop. Its lifetime is the daemon's: the stop signal ends it,
-// and a slow board never delays local admission. The stop flag is written by
+// The provider loop: one turn every providerCfg.pollS seconds, independent of
+// the local claim loop. Its lifetime is the daemon's: the stop signal ends it,
+// and a slow provider never delays local admission. The stop flag is written by
 // the signal handler, which this loop reads on every turn.
-async function boardLoop(): Promise<void> {
+async function providerLoop(): Promise<void> {
   while (true) {
     if (stopping) {
       break;
     }
     try {
-      boardBusy = await boardTick();
+      providerBusy = await providerTick();
     } catch (e) {
-      // A board error is never fatal to the daemon.
-      process.stderr.write("coordinate: board tick failed: " + (e instanceof Error ? e.message : String(e)) + "\n");
+      // A provider error is never fatal to the daemon.
+      process.stderr.write("coordinate: provider tick failed: " + (e instanceof Error ? e.message : String(e)) + "\n");
     }
     // Sleep in short slices so a stop is noticed within a second even when a
-    // board round trip is in flight.
-    for (let i = 0; i < boardCfg.pollS * 10; i++) {
+    // provider round trip is in flight.
+    for (let i = 0; i < providerCfg.pollS * 10; i++) {
       if (stopping) {
         break;
       }
@@ -774,11 +778,11 @@ async function boardLoop(): Promise<void> {
 // is retried on the next tick instead of killing the daemon: an unhandled
 // SQLITE_BUSY here used to exit the process and lose the queue with it.
 const program = gen(function* () {
-  // Start the board loop as a detached fiber. It shares the db handle with
-  // the local loop; SQLite serializes the writes. A board that never answers
-  // leaves this loop free to claim local work.
-  if (boardClient !== null) {
-    void boardLoop();
+  // Start the provider loop as a detached fiber. It shares the db handle with
+  // the local loop; SQLite serializes the writes. A provider that never
+  // answers leaves this loop free to claim local work.
+  if (providerClient !== null) {
+    void providerLoop();
   }
   while (true) {
     let busy = false;
