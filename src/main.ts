@@ -1572,10 +1572,10 @@ function buildGroupCommands(): Record<string, CommandDef> {
             );
           }
           if (machineCap !== null) {
-            q.setCap(db, "machine", machineCap);
+            q.setCap(db, q.SETTING_MACHINE_CAP, machineCap);
           }
           if (repoCap !== null) {
-            q.setCap(db, "repo", repoCap);
+            q.setCap(db, q.SETTING_REPO_CAP, repoCap);
           }
           process.stdout.write(JSON.stringify(capSnapshot(db)) + "\n");
         },

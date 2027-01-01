@@ -725,6 +725,10 @@ interface Parsed {
   jid: number;
   kind: string;
   payload: Payload;
+  // True when the claim adopted a job whose process survived a daemon
+  // handoff: the work is already running, so the caller must not spawn a
+  // second attempt beside it.
+  adopted?: boolean;
 }
 
 export function enqueue(db: Database, payload: Payload, priority = 0, maxAttempts = 3, runAt: number | null = null, maxRuntimeS: number | null = null, kind: string = "cmd", lane: string | null = null): number {
@@ -859,13 +863,28 @@ export function claim(db: Database, owner: string): Parsed | null {
     if (lane !== null) {
       laneUsed[lane] = (laneUsed[lane] === undefined ? 0 : laneUsed[lane]) + claimCost;
     }
-    qRun(db, "UPDATE jobs SET status='running', attempts=attempts+1, lease_owner=?, lease_expires_at=?, claim_at=?, deadline_at=? WHERE id=?", [
-      owner,
-      exp,
-      now,
-      deadlineAt,
-      jid,
-    ]);
+    // A handoff survivor: releaseOnHandoff queued this job with its pgid
+    // intact, because the old daemon's child is still alive. Adopt it rather
+    // than spawning a second attempt beside the survivor.
+    const prev = qOne(db, "SELECT pgid, attempts FROM jobs WHERE id=?", [jid]) as { pgid: number | null; attempts: number } | null;
+    const survivor = prev !== null && prev.pgid !== null && prev.pgid > 1 && groupAlive(prev.pgid);
+    if (survivor) {
+      qRun(db, "UPDATE jobs SET status='running', lease_owner=?, lease_expires_at=?, claim_at=?, deadline_at=? WHERE id=?", [
+        owner,
+        exp,
+        now,
+        deadlineAt,
+        jid,
+      ]);
+    } else {
+      qRun(db, "UPDATE jobs SET status='running', attempts=attempts+1, lease_owner=?, lease_expires_at=?, claim_at=?, deadline_at=? WHERE id=?", [
+        owner,
+        exp,
+        now,
+        deadlineAt,
+        jid,
+      ]);
+    }
     {
       using insSlot = db.prepareRaw("INSERT INTO leases(grant_id,key,owner_id,cost,acquired_at,lease_expires_at) VALUES(?,?,?,?,?,?)");
       for (const k of keys) {
@@ -875,8 +894,8 @@ export function claim(db: Database, owner: string): Parsed | null {
     const attempt = (
       qOne(db, "SELECT attempts FROM jobs WHERE id=?", [jid]) as { attempts: number } | null
     )?.attempts;
-    emit(db, jid, "claimed", { owner, attempt: attempt === undefined ? null : attempt });
-    return { jid, kind: row.kind, payload };
+    emit(db, jid, "claimed", { owner, attempt: attempt === undefined ? null : attempt, adopted: survivor ? true : null });
+    return { jid, kind: row.kind, payload, adopted: survivor };
   }
   return null;
 }
@@ -897,8 +916,56 @@ export function heartbeat(db: Database, jid: number, owner: string): boolean {
   return cur.changes > 0;
 }
 
-export function finish(db: Database, jid: number, owner: string, status: string, outcome: string | null = null, exitCode: number | null = null): string | null {
+// A daemon that stops cleanly hands its running jobs to whoever comes next.
+//
+// The jobs' processes keep running: they are detached, and the stop contract
+// says agents keep working when the orchestrator stops. What must NOT happen
+// is the next daemon treating those jobs as abandoned. The reaper
+// (killOrphans in reap) kills the process group of every job whose lease
+// expired, so a lease left to expire after a handoff destroys exactly the
+// work the handoff was supposed to preserve: a restart reaps its own
+// children one lease TTL later.
+//
+// So the shutdown path releases the leases instead of letting them expire:
+// lease_owner and lease_expires_at go, the pgid stays (the survivor is still
+// the job), and the job goes back to 'queued' so the next daemon re-claims it
+// and can adopt the surviving process group. The attempt counter does not
+// move: the work was not lost, it was handed over.
+//
+// This is the crash-safe half's counterpart: an unclean exit still relies on
+// lease expiry and the reaper, because a killed daemon cannot release
+// anything.
+export function releaseOnHandoff(db: Database, owner: string): number[] {
   using _tx = writeTx(db);
+  const rows = qAll(
+    db,
+    "SELECT id FROM jobs WHERE status='running' AND lease_owner=?",
+    [owner],
+  ) as IdRow[];
+  for (const row of rows) {
+    // The pgid and the log files stay: the process group is still alive and
+    // the next daemon adopts it rather than spawning a second attempt.
+    qRun(
+      db,
+      "UPDATE jobs SET status='queued', lease_owner=NULL, lease_expires_at=NULL, claim_at=NULL WHERE id=? AND status='running' AND lease_owner=?",
+      [row.id, owner],
+    );
+    emit(db, row.id, "requeued", { reason: "daemon handoff" });
+  }
+  qRun(db, "DELETE FROM concurrency_slots WHERE job_id IN (SELECT id FROM jobs WHERE status<>'running')", []);
+  qRun(
+    db,
+    "DELETE FROM leases WHERE owner_id IN (SELECT 'job:' || id FROM jobs WHERE status<>'running')",
+    [],
+  );
+  const out: number[] = [];
+  for (const r of rows) {
+    out.push(r.id);
+  }
+  return out;
+}
+
+export function finish(db: Database, jid: number, owner: string, status: string, outcome: string | null = null, exitCode: number | null = null): string | null {  using _tx = writeTx(db);
   chargeRuntime(db, jid);
   qRun(db, "UPDATE jobs SET status=?, outcome=COALESCE(?, outcome), lease_owner=NULL, lease_expires_at=NULL, pgid=NULL, pidfile=NULL, claim_at=NULL WHERE id=? AND status='running' AND lease_owner=?", [
     status,
@@ -1345,6 +1412,14 @@ function pidAlive(pid: number): boolean {
     const code = (e as NodeJS.ErrnoException).code;
     return code === "EPERM";
   }
+}
+
+// Liveness of a detached job's process group. The group leader is the pid the
+// daemon recorded, so a signal-0 probe on it answers "did the handoff
+// survivor survive?". Windows has no process groups: the detached child is
+// its own leader, so the pid probe is the answer there too.
+function groupAlive(pgid: number): boolean {
+  return pidAlive(pgid);
 }
 
 // Liveness by owner kind: jobs defer to their job row, processes probe the pid,

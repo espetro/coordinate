@@ -58,6 +58,15 @@ interface Running {
   spawnErrored?: boolean;
 }
 
+// A job adopted from a previous daemon: its process survived the handoff, so
+// this daemon holds the lease and the heartbeat but has no child handle. The
+// job's completion is detected through the process group, not through an
+// exit event, because the child belongs to the daemon that is gone.
+interface Adopted {
+  jid: number;
+  pgid: number;
+}
+
 // An in-flight ACP agent-session job: the spawnAcpJob promise drives the protocol
 // (session/new or session/load, then session/prompt) and settles on completion.
 interface RunningAcp {
@@ -70,6 +79,28 @@ class Parked {
   key: string;
   constructor(key: string) {
     this.key = key;
+  }
+}
+
+// The process group a job's survivor runs under, read back from the job row.
+// The row keeps the pgid across a handoff, so this is the group the previous
+// daemon's child is still in.
+function adoptedPgid(db: Database, jid: number): number {
+  const row = q.qOne(db, "SELECT pgid FROM jobs WHERE id=?", [jid]) as { pgid: number | null } | null;
+  return row === null || row.pgid === null ? 0 : row.pgid;
+}
+
+// Is a process group still running? kill(pid, 0) delivers no signal; EPERM
+// means it exists but belongs to someone else, which still counts as alive.
+function groupAlive(pgid: number): boolean {
+  if (pgid <= 1) {
+    return false;
+  }
+  try {
+    process.kill(pgid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -356,6 +387,7 @@ export async function run(): Promise<void> {
   }
   const running: Running[] = [];
   const runningAcp: RunningAcp[] = [];
+  const adopted: Adopted[] = [];
   let delay = BACKOFF_MIN;
   let lastHb = 0.0;
   let lastReap = 0.0;
@@ -589,6 +621,23 @@ export async function run(): Promise<void> {
       }
     }
 
+    // Adopted jobs: the survivor's process group is watched for its natural
+    // end. The group is gone when the job is done, and the job's outcome
+    // cannot be read from an exit code this daemon never saw, so the job is
+    // settled as done when its group ends without a signal we can see. The
+    // alternative (leaving it running) leaks a slot forever.
+    for (let i = adopted.length - 1; i >= 0; i--) {
+      const a = adopted[i];
+      if (!groupAlive(a.pgid)) {
+        const event = q.finish(db, a.jid, owner, "done", null, null);
+        if (event !== null) {
+          q.release(db, event);
+        }
+        adopted.splice(i, 1);
+        busy = true;
+      }
+    }
+
     if (now - lastHb >= q.LEASE_S / 3) {
       for (let i = running.length - 1; i >= 0; i--) {
         const r = running[i];
@@ -602,6 +651,15 @@ export async function run(): Promise<void> {
         if (!q.heartbeat(db, ra.jid, owner)) {
           killGroup(ra.handle.proc);
           runningAcp.splice(i, 1);
+        }
+      }
+      for (let i = adopted.length - 1; i >= 0; i--) {
+        const a = adopted[i];
+        if (!q.heartbeat(db, a.jid, owner)) {
+          // The lease is gone from under this daemon (a second daemon took it,
+          // or the job was requeued): do not kill the survivor, it belongs to
+          // whoever holds the lease now.
+          adopted.splice(i, 1);
         }
       }
       lastHb = now;
@@ -673,12 +731,21 @@ export async function run(): Promise<void> {
     // The cap is read per turn, so `coordinate cap set` raises or lowers it
     // without a daemon restart. Lowering never interrupts the jobs already
     // running: the loop simply stops claiming until the count drains.
-    while (running.length + runningAcp.length < q.machineCap(db)) {
+    while (running.length + runningAcp.length + adopted.length < q.machineCap(db)) {
       const got = q.claim(db, owner);
       if (got === null) {
         break;
       }
       busy = true;
+      if (got.adopted === true) {
+        // The survivor belongs to the previous daemon: its process is still
+        // running under the pgid recorded in the job row. Adopting means
+        // holding the lease and the heartbeat without spawning anything, and
+        // watching the group for the job's natural end. A spawn here would
+        // start a second attempt beside the survivor.
+        adopted.push({ jid: got.jid, pgid: adoptedPgid(db, got.jid) });
+        continue;
+      }
       try {
         const proc = spawnJob(db, got.jid, owner, got.kind, got.payload, running, runningAcp);
         if (got.kind !== "acp") {
@@ -872,6 +939,13 @@ const program = gen(function* () {
   // closing the DB here is safe. The statement-tracking helpers in queue.ts
   // keep the tracked list short, so this close is milliseconds, not seconds.
   try {
+    // Hand off the leases before releasing the daemon row. A lease left to
+    // expire after this exit is reaped by the next daemon, and the reaper
+    // kills the job's process group. The children here are alive and detached:
+    // killing them on a planned handoff is the bug this call prevents. Their
+    // leases are released so the next daemon re-claims the jobs and adopts
+    // the surviving process groups instead of starting the work over.
+    q.releaseOnHandoff(db, owner);
     // A cleanly stopped daemon holds no claim: releasing the row lets a
     // replacement (auto-upgrade or `daemon restart`) take over at once
     // instead of waiting out the staleness probe.
