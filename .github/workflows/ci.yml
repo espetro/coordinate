@@ -96,7 +96,7 @@ jobs:
       - name: Build the linux-x64 ELF
         run: |
           scriptc build src/main-elf.ts \
-            --npm-static effect,@cutils/sqlite,@cutils/cli \
+            --npm-static effect,@cutils/sqlite,@cutils/cli,@chttp/acp \
             --ffi node_modules/@cutils/sqlite/ffi.json \
             -o coordinate-smoke
       - name: Run the verb battery against the binary
