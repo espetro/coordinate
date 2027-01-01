@@ -449,7 +449,7 @@ export class AcpClient {
     this._transport = new ProcTransport(proc);
     this._inner = new AcpInnerClient({
       name: "coordinate",
-      version: "0.7.4",
+      version: "0.7.5",
       transport: this._transport,
       timeoutMs: 30000,
       promptTimeoutMs: 3600000,
