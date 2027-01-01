@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@changesets/cli": "3.0.3",
+    "@cutils/model": "0.11.0",
     "@docmd/core": "0.10.1",
     "@scriptc/runtime-darwin-arm64": "0.6.1",
     "@scriptc/runtime-darwin-x64": "0.6.1",
