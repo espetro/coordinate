@@ -20,6 +20,6 @@ exec env SCRIPTC_TARGET=x86_64-windows-gnu \
   SCRIPTC_LINKER="$PWD/scripts/zigcc-wrap" \
   SCRIPTC_EXTRA_OBJS="$PWD/scripts/win/chkstk.o" \
   scriptc build src/main-elf.ts \
-  --npm-static effect,@cutils/sqlite,@cutils/cli,@chttp/acp \
+  --npm-static effect,@cutils/sqlite,@cutils/cli,@chttp/acp,@chttp/val \
   --ffi node_modules/@cutils/sqlite/ffi.json \
   -o "$OUT" "$@"

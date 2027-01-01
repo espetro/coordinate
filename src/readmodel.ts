@@ -6,7 +6,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Database } from "@cutils/sqlite";
+import * as v from "@chttp/val";
 import * as q from "./queue.ts";
+import { PayloadSchema } from "./schemas.ts";
 
 // Canonical machine record version. Additive fields are allowed within v1;
 // renames and type changes require a new version.
@@ -76,17 +78,46 @@ function round3(x: number): number {
 
 // Decode the stored payload exactly once. A row whose payload is not a JSON
 // object surfaces as `{"_raw": <text>}` so a single bad row cannot break a
-// collection consumer.
+// collection consumer. A payload that parses but does not match the schema is
+// returned as-is: the schema tells a caller the row drifted, it does not hide
+// the row. `parsePayload` reports the drift for callers that care.
 export function decodePayload(payload: string): Record<string, unknown> {
+  const parsed = parsePayload(payload);
+  return parsed.value;
+}
+
+// The schema-checked decode plus its issues. `issues` is null when the row
+// matched the payload schema.
+export interface DecodedPayload {
+  value: Record<string, unknown>;
+  issues: string[] | null;
+}
+
+export function parsePayload(payload: string): DecodedPayload {
+  let raw: unknown;
   try {
-    const v = JSON.parse(payload) as unknown;
-    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-      return v as Record<string, unknown>;
-    }
-    return { _raw: payload };
+    raw = JSON.parse(payload) as unknown;
   } catch {
-    return { _raw: payload };
+    return { value: { _raw: payload }, issues: ["payload is not JSON"] };
   }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return { value: { _raw: payload }, issues: ["payload is not a JSON object"] };
+  }
+  const r = v.safeParse(PayloadSchema, raw);
+  if (r.success) {
+    return { value: raw as Record<string, unknown>, issues: null };
+  }
+  // Narrow the issues inline: under scriptc the inferred surface of a copied
+  // VIssue[] loses its type, so read the length where the type is known.
+  const issues: string[] = [];
+  if (r.issues !== null) {
+    for (let i = 0; i < r.issues.length; i++) {
+      const issue = r.issues[i];
+      const where = issue.path === null ? "" : issue.path.join(".") + ": ";
+      issues.push(where + issue.type + " (expected " + issue.expected + ")");
+    }
+  }
+  return { value: raw as Record<string, unknown>, issues: issues };
 }
 
 // The canonical v1 job record: the full row plus the derived timecap fields

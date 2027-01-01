@@ -17,9 +17,11 @@
 import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as v from "@chttp/val";
 import { env, dbPath } from "./env.ts";
 import * as q from "./queue.ts";
 import { Database } from "@cutils/sqlite";
+import { AgentSpecSchema } from "./schemas.ts";
 // Effect v4 for the request/response lifetime: Effect.callback replaces the
 // hand-rolled 10ms poll loop, and acquireRelease scopes the agent process to
 // the session turn. Deep function-style imports, like daemon.ts.
@@ -89,7 +91,20 @@ export function loadRegistry(p: string | null): Record<string, AgentSpec> {
   const out: Record<string, AgentSpec> = {};
   for (const name of Object.keys(raw)) {
     const spec = raw[name];
-    out[name] = { command: spec.command, args: spec.args === undefined ? [] : spec.args };
+    const r = v.safeParse(AgentSpecSchema, spec);
+    if (!r.success) {
+      const issues: string[] = [];
+      if (r.issues !== null) {
+        for (let i = 0; i < r.issues.length; i++) {
+          const issue = r.issues[i];
+          const where = issue.path === null ? "" : issue.path.join(".") + ": ";
+          issues.push(where + issue.type);
+        }
+      }
+      throw new Error("registry entry for " + name + " failed schema: " + issues.join(", "));
+    }
+    const parsed = r.output as { command: string; args?: string[] };
+    out[name] = { command: parsed.command, args: parsed.args === undefined ? [] : parsed.args };
   }
   return out;
 }

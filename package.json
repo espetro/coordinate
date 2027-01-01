@@ -17,11 +17,12 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.tooling.json"
   },
   "dependencies": {
+    "@chttp/acp": "0.8.0",
+    "@chttp/val": "0.6.0",
     "@cutils/cli": "0.9.0",
     "@cutils/sqlite": "0.8.0",
     "effect": "4.1.5",
-    "tui": "0.5.0",
-    "@chttp/acp": "0.8.0"
+    "tui": "0.5.0"
   },
   "devDependencies": {
     "@changesets/cli": "3.0.3",
@@ -30,11 +31,11 @@
     "@scriptc/runtime-darwin-x64": "0.6.1",
     "@scriptc/runtime-win32-x64-msvc": "0.6.1",
     "@types/node": "24.0.0",
+    "fast-check": "5.0.1",
     "koffi": "2.14.1",
     "oxfmt": "0.79.0",
     "oxlint": "1.94.0",
-    "typescript": "7.0.2",
-    "fast-check": "5.0.1"
+    "typescript": "7.0.2"
   },
   "author": "Joaquin Terrasa & contributors",
   "license": "Apache-2.0"
