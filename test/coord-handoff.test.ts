@@ -34,7 +34,8 @@ import "@cutils/sqlite/node-binding";
 // The compiled artifact when it exists, the source entry otherwise. The
 // source path exercises the same code through node.
 function cli(): { cmd: string; args: string[] } {
-  const dist = path.join(process.cwd(), "dist", "coordinate-0.7.4-darwin-arm64");
+  const version = (JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf-8")) as { version: string }).version;
+  const dist = path.join(process.cwd(), "dist", "coordinate-" + version + "-darwin-arm64");
   if (fs.existsSync(dist)) {
     return { cmd: dist, args: [] };
   }
