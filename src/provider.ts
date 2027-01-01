@@ -21,6 +21,8 @@
 // `id` matches a request to its answer, so several calls can be in flight.
 
 import * as cp from "node:child_process";
+import * as v from "@chttp/val";
+import { WireResponseSchema } from "./schemas.ts";
 
 // What a provider is: an id, a command to run, and the config it needs.
 export interface ProviderSpec {
@@ -202,14 +204,22 @@ export class ProviderClient {
       if (trimmed === "") {
         continue;
       }
-      let resp: WireResponse;
+      let raw: unknown;
       try {
-        resp = JSON.parse(trimmed) as WireResponse;
+        raw = JSON.parse(trimmed) as unknown;
       } catch {
         // A line that is not JSON is noise on the adapter's stdout. Skipping
         // it is better than failing every call in flight.
         continue;
       }
+      // The wire boundary is schema-checked: an adapter that answers with the
+      // wrong shape is a broken adapter, and dropping the line keeps every
+      // other call in flight alive.
+      const parsed = v.safeParse(WireResponseSchema, raw);
+      if (!parsed.success) {
+        continue;
+      }
+      const resp = parsed.output as WireResponse;
       const pending = this.pending.get(resp.id);
       if (pending === undefined) {
         continue;

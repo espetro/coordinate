@@ -1,26 +1,72 @@
-// ACP agent-session lane (port of the legacy/python ACP path, inlined).
+// ACP agent-session lane, built on @chttp/acp.
 //
 // The Python daemon spawned an external `fleet-acp` wrapper that spoke Agent Client
 // Protocol JSON-RPC 2.0 (ndjson over the agent's stdin/stdout) and printed a
-// `{"sessionId": ...}` line for the dispatcher to persist. This port speaks the protocol
+// {"sessionId": ...} line for the dispatcher to persist. This port speaks the protocol
 // directly: the daemon spawns the agent command from a registry file (same
 // {"<name>": {"command": ..., "args": [...]}} format), runs initialize, session/new or
-// session/load, then session/prompt and waits for the stopReason. Protocol subset per the
-// lane contract: session/new, session/load, session/prompt, session/cancel, and the
-// session/update + session/request_permission notifications needed to detect completion.
+// session/load, then session/prompt and waits for the stopReason.
+//
+// The protocol machinery (JSON-RPC framing, request correlation, capability
+// negotiation, reverse-request dispatch) now lives in @chttp/acp. This module
+// keeps the daemon-shaped surface coordinate depends on: the registry loader,
+// the payload reader, the job lifecycle, and the process-group teardown.
+//
 // The registry default mirrors the bench: bench/agents.stub.json next to the repo root.
 
 import * as cp from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as v from "@chttp/val";
 import { env, dbPath } from "./env.ts";
 import * as q from "./queue.ts";
 import { Database } from "@cutils/sqlite";
+import { AgentSpecSchema } from "./schemas.ts";
 // Effect v4 for the request/response lifetime: Effect.callback replaces the
 // hand-rolled 10ms poll loop, and acquireRelease scopes the agent process to
 // the session turn. Deep function-style imports, like daemon.ts.
 import { callback, fail, flatMap, gen, runPromise, scoped, succeed } from "effect/Effect";
 import type { Effect } from "effect/Effect";
+
+import { AcpClient as AcpInnerClient, Transport } from "@chttp/acp";
+import type {
+  ContentBlock,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  RequestId,
+  SessionRequestPermissionParams,
+  FsReadTextFileParams,
+  FsWriteTextFileParams,
+  TerminalCreateParams,
+  TerminalOutputParams,
+  TerminalWaitForExitParams,
+  TerminalKillParams,
+  TerminalReleaseParams,
+  ElicitationCreateParams,
+} from "@chttp/acp";
+
+// Re-export the ACP handler parameter/result types so callers don't need
+// a direct @chttp/acp import.
+export type {
+  SessionRequestPermissionParams,
+  SessionRequestPermissionResult,
+  FsReadTextFileParams,
+  FsReadTextFileResult,
+  FsWriteTextFileParams,
+  FsWriteTextFileResult,
+  TerminalCreateParams,
+  TerminalCreateResult,
+  TerminalOutputParams,
+  TerminalOutputResult,
+  TerminalWaitForExitParams,
+  TerminalWaitForExitResult,
+  TerminalKillParams,
+  TerminalKillResult,
+  TerminalReleaseParams,
+  TerminalReleaseResult,
+  ElicitationCreateParams,
+  ElicitationCreateResult,
+} from "@chttp/acp";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -45,7 +91,20 @@ export function loadRegistry(p: string | null): Record<string, AgentSpec> {
   const out: Record<string, AgentSpec> = {};
   for (const name of Object.keys(raw)) {
     const spec = raw[name];
-    out[name] = { command: spec.command, args: spec.args === undefined ? [] : spec.args };
+    const r = v.safeParse(AgentSpecSchema, spec);
+    if (!r.success) {
+      const issues: string[] = [];
+      if (r.issues !== null) {
+        for (let i = 0; i < r.issues.length; i++) {
+          const issue = r.issues[i];
+          const where = issue.path === null ? "" : issue.path.join(".") + ": ";
+          issues.push(where + issue.type);
+        }
+      }
+      throw new Error("registry entry for " + name + " failed schema: " + issues.join(", "));
+    }
+    const parsed = r.output as { command: string; args?: string[] };
+    out[name] = { command: parsed.command, args: parsed.args === undefined ? [] : parsed.args };
   }
   return out;
 }
@@ -86,7 +145,10 @@ export function parseAgentLine(line: string): AgentMessage | null {
     return {
       response: {
         id: msg["id"] as number,
-        result: (msg["result"] as Record<string, unknown> | undefined) === undefined ? null : (msg["result"] as Record<string, unknown>),
+        result:
+          (msg["result"] as Record<string, unknown> | undefined) === undefined
+            ? null
+            : (msg["result"] as Record<string, unknown>),
         error: err === undefined || err === null ? null : { code: err.code, message: err.message },
       },
       notification: null,
@@ -94,7 +156,10 @@ export function parseAgentLine(line: string): AgentMessage | null {
   }
   if (msg["method"] !== undefined) {
     const params = msg["params"] as Record<string, unknown> | undefined;
-    return { response: null, notification: { method: msg["method"] as string, params: params === undefined ? {} : params } };
+    return {
+      response: null,
+      notification: { method: msg["method"] as string, params: params === undefined ? {} : params },
+    };
   }
   return null;
 }
@@ -107,113 +172,147 @@ export function stopReasonOf(result: Record<string, unknown> | null): string {
   return "end_turn";
 }
 
-interface PendingSlot {
-  resolved: boolean;
-  response: RpcResponse | null;
-  resume: ((e: Effect<RpcResponse, Error>) => void) | null;
-}
+// ProcTransport: a @chttp/acp Transport over an ALREADY-SPAWNED child process.
+//
+// coordinate spawns the agent itself, detached, in its own process group, with
+// stderr redirected to the attempt's log file (an fd, not a pipe). The
+// @chttp/acp StdioTransport spawns its own child with a fixed stdio shape, so
+// the daemon needs this adapter to keep its spawn semantics.
+//
+// The framing rules are the same as StdioTransport's: responses carry an id
+// and a result or an error, reverse-requests carry an id and a method,
+// notifications carry only a method.
+export class ProcTransport extends Transport {
+  _proc: cp.ChildProcess;
+  _buffer: string;
+  _closed: boolean;
+  _stderrTail: string;
+  // Pending table: request id -> index into _pendOk/_pendErr.
+  _pend: { [k: string]: number };
+  _pendOk: ((r: JsonRpcResponse) => void)[];
+  _pendErr: ((e: Error) => void)[];
 
-// A failed RPC response as an Effect error. A plain function, not an inline
-// effect constructor call inside callback bodies, so the shape stays obvious.
-function failRequest(message: string): Effect<RpcResponse, Error> {
-  return fail(new Error(message));
-}
-
-// mapResponse: the protocol calls all answer with an RpcResponse whose
-// `error` field carries the failure. This turns one into an Effect that
-// fails with an Error, so the turn program reads as ordinary Effect code.
-function mapResponse<A>(f: (r: RpcResponse) => A): (self: Effect<RpcResponse, Error>) => Effect<A, Error> {
-  return (self) =>
-    flatMap(self, (r) => {
-      try {
-        return succeed(f(r));
-      } catch (e) {
-        return fail(e instanceof Error ? e : new Error(String(e)));
-      }
-    });
-}
-
-// Minimal ACP client over a child process's stdin/stdout. The daemon calls request()
-// (fire and await), notify() and reads agent notifications through the onNotification
-// callback; session/update chunks are ignored beyond completion detection.
-export class AcpClient {
-  private proc: cp.ChildProcess;
-  private nextId = 1;
-  // A Map, not a Record: `delete map.get(key)` compiles under scriptc where
-  // `delete obj[numberKey]` is SC1090, and the daemon needs this file static.
-  private pending = new Map<number, PendingSlot>();
-  private buffer = "";
-  private closed = false;
-
-  constructor(proc: cp.ChildProcess, onNotification: (n: RpcNotification) => void) {
-    this.proc = proc;
+  constructor(proc: cp.ChildProcess) {
+    super();
+    this._proc = proc;
+    this._buffer = "";
+    this._closed = false;
+    this._stderrTail = "";
+    this._pend = {};
+    this._pendOk = [];
+    this._pendErr = [];
     const stdout = proc.stdout;
     if (stdout !== null && stdout !== undefined) {
       stdout.setEncoding("utf8");
       stdout.on("data", (chunk: string) => {
-        this.buffer = this.buffer + chunk;
-        this.drain(onNotification);
+        this._buffer = this._buffer + chunk;
+        this.drain();
       });
       stdout.on("end", () => {
-        this.closed = true;
+        this._closed = true;
         this.failAll("agent stdout closed");
       });
       stdout.on("error", () => {
-        this.closed = true;
+        this._closed = true;
         this.failAll("agent stdout error");
       });
     }
+    const stderr = proc.stderr;
+    if (stderr !== null && stderr !== undefined) {
+      stderr.on("data", (chunk: Uint8Array) => {
+        this._stderrTail = (this._stderrTail + new TextDecoder().decode(chunk)).slice(-2048);
+      });
+    }
+    proc.on("error", () => {
+      this._closed = true;
+      this.failAll("agent process error");
+    });
+    proc.on("exit", (code: number | null) => {
+      this._closed = true;
+      if (code !== 0 && code !== null) {
+        this.failAll("agent exited " + String(code) + ": " + this._stderrTail);
+      }
+    });
   }
 
-  private drain(onNotification: (n: RpcNotification) => void): void {
+  // Reads complete lines out of the buffer and routes each one.
+  drain(): void {
     for (;;) {
-      const nl = this.buffer.indexOf("\n");
+      const nl = this._buffer.indexOf("\n");
       if (nl === -1) {
         return;
       }
-      const line = this.buffer.slice(0, nl);
-      this.buffer = this.buffer.slice(nl + 1);
-      const msg = parseAgentLine(line);
-      if (msg === null) {
+      const line = this._buffer.slice(0, nl);
+      this._buffer = this._buffer.slice(nl + 1);
+      if (line.trim().length === 0) {
         continue;
       }
-      if (msg.response !== null) {
-        const slot = this.pending.get(msg.response.id);
-        if (slot !== undefined && !slot.resolved) {
-          slot.resolved = true;
-          slot.response = msg.response;
-          if (slot.resume !== null) {
-            this.pending.delete(msg.response.id);
-            const resume = slot.resume;
-            slot.resume = null;
-            resume(succeed(msg.response));
-          }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue; // agents may print non-RPC noise
+      }
+      if (parsed === null || typeof parsed !== "object") {
+        continue;
+      }
+      const msgEnv = parsed as { [k: string]: unknown };
+      const hasId = msgEnv["id"] !== undefined && msgEnv["id"] !== null;
+      const hasResultOrError = msgEnv["result"] !== undefined || msgEnv["error"] !== undefined;
+      const hasMethod = typeof msgEnv["method"] === "string";
+      if (hasId && hasResultOrError && !hasMethod) {
+        const key = this.idKey(msgEnv["id"] as RequestId);
+        const idx = this._pend[key];
+        if (idx !== undefined) {
+          const ok = this._pendOk[idx];
+          this.dropPending(key, idx);
+          ok(msgEnv as unknown as JsonRpcResponse);
+          continue;
         }
-      } else if (msg.notification !== null) {
-        onNotification(msg.notification);
+      } else if (hasMethod && hasId) {
+        // A reverse-request from the agent (has both method and id).
+        this.emitReverse(msgEnv as unknown as JsonRpcRequest);
+        continue;
+      } else if (hasMethod) {
+        // A notification from the agent (method, no id).
+        this.emitNote(msgEnv as unknown as JsonRpcRequest);
+        continue;
+      }
+      // Unmatched response or malformed message — drop.
+    }
+  }
+
+  idKey(id: RequestId): string {
+    return typeof id === "number" ? "#" + String(id) : id;
+  }
+
+  // Removes one pending entry; array splices shift every later index, so the
+  // id->index record is re-keyed in the same pass.
+  dropPending(key: string, idx: number): void {
+    delete this._pend[key];
+    this._pendOk.splice(idx, 1);
+    this._pendErr.splice(idx, 1);
+    for (const k in this._pend) {
+      if (this._pend[k] > idx) {
+        this._pend[k] = this._pend[k] - 1;
       }
     }
   }
 
-  private failAll(reason: string): void {
-    // oxlint-disable-next-line no-useless-spread -- copy guards deletion during iteration
-    for (const key of [...this.pending.keys()]) {
-      const slot = this.pending.get(key);
-      if (slot !== undefined && !slot.resolved) {
-        slot.resolved = true;
-        this.pending.delete(key);
-        if (slot.resume !== null) {
-          const resume = slot.resume;
-          slot.resume = null;
-          resume(succeed({ id: key, result: null, error: { code: -32000, message: reason } }));
-        }
+  failAll(reason: string): void {
+    while (this._pendErr.length > 0) {
+      const cb = this._pendErr.shift();
+      if (cb !== null && cb !== undefined) {
+        cb(new Error(reason));
       }
     }
+    this._pendOk = [];
+    this._pend = {};
   }
 
-  private send(msg: Record<string, unknown>): void {
-    const stdin = this.proc.stdin;
-    if (stdin === null || stdin === undefined || this.closed) {
+  send(msg: Record<string, unknown>): void {
+    const stdin = this._proc.stdin;
+    if (stdin === null || stdin === undefined || this._closed) {
       throw new Error("agent stdin closed");
     }
     // EPIPE on a dead agent surfaces as an async stdin 'error' event, not as
@@ -221,53 +320,253 @@ export class AcpClient {
     // daemon. The client is marked closed, which fails the pending request
     // through failAll; the next send throws the typed "agent stdin closed".
     stdin.on("error", () => {
-      this.closed = true;
+      this._closed = true;
     });
     stdin.write(JSON.stringify(msg) + "\n");
   }
 
-  notify(method: string, params: Record<string, unknown>): void {
-    this.send({ jsonrpc: "2.0", method: method, params: params });
-  }
-
-  // request: send one JSON-RPC call and wait for its response. Effect.callback
-  // replaces the hand-rolled 10ms poll loop: the response resumes the effect
-  // directly, and the timeout is one timer instead of a poll that re-checks
-  // the clock every 10ms.
-  request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<RpcResponse> {
-    return runPromise(this.requestEffect(method, params, timeoutMs));
-  }
-
-  requestEffect(method: string, params: Record<string, unknown>, timeoutMs: number): Effect<RpcResponse, Error> {
-    const rid = this.nextId;
-    this.nextId = this.nextId + 1;
-    const slot: PendingSlot = { resolved: false, response: null, resume: null };
-    this.pending.set(rid, slot);
-    try {
-      this.send({ jsonrpc: "2.0", id: rid, method: method, params: params });
-    } catch (e) {
-      this.pending.delete(rid);
-      return failRequest(e instanceof Error ? e.message : String(e));
+  request(req: JsonRpcRequest, timeoutMs: number): Promise<JsonRpcResponse> {
+    const id = req.id;
+    if (id === undefined || id === null) {
+      // A notification: write the line, answer with an empty envelope.
+      try {
+        this.send({
+          jsonrpc: "2.0",
+          method: req.method,
+          params: req.params === undefined ? {} : req.params,
+        });
+      } catch {
+        // best-effort, like the old notify()
+      }
+      return Promise.resolve({ jsonrpc: "2.0", id: "", result: {} });
     }
-    return callback<RpcResponse, Error>((resume) => {
-      slot.resume = resume;
-      const timer: NodeJS.Timeout = setTimeout(() => {
-        const current = this.pending.get(rid);
-        if (current !== undefined && !current.resolved) {
-          current.resolved = true;
-          this.pending.delete(rid);
-          if (current.resume !== null) {
-            const r = current.resume;
-            current.resume = null;
-            r(failRequest(method + " timed out"));
+    const key = this.idKey(id);
+    return new Promise<JsonRpcResponse>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          const idx = this._pend[key];
+          if (idx !== undefined) {
+            this.dropPending(key, idx);
           }
+          reject(new Error(req.method + " timed out"));
         }
       }, timeoutMs);
       // The timer must not keep the process alive on its own. The cast is
       // narrowed to a named interface (not an inline object type) so scriptc
       // can lower the method call.
       timer.unref();
+      this._pend[key] = this._pendOk.length;
+      this._pendOk.push((r: JsonRpcResponse) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(r);
+        }
+      });
+      this._pendErr.push((e: Error) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(e);
+        }
+      });
+      try {
+        this.send({
+          jsonrpc: "2.0",
+          id: id,
+          method: req.method,
+          params: req.params === undefined ? {} : req.params,
+        });
+      } catch (e) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          const idx = this._pend[key];
+          if (idx !== undefined) {
+            this.dropPending(key, idx);
+          }
+          reject(e instanceof Error ? e : new Error(String(e)));
+        }
+      }
     });
+  }
+
+  // Writes a JSON-RPC response back to the agent (for reverse-requests).
+  sendResponse(res: JsonRpcResponse): void {
+    try {
+      this.send({
+        jsonrpc: "2.0",
+        id: res.id,
+        result: res.result === undefined ? null : res.result,
+        error: res.error === undefined ? null : res.error,
+      });
+    } catch {
+      // the agent is gone; nothing to answer
+    }
+  }
+
+  close(): Promise<void> {
+    this._closed = true;
+    this.failAll("transport closed");
+    return Promise.resolve();
+  }
+}
+
+// Coordinate's ACP client facade over @chttp/acp's AcpClient.
+//
+// The protocol work is @chttp/acp's; this class keeps coordinate's Effect-shaped
+// surface (requestEffect and friends) so the daemon's turn program stays ordinary
+// Effect code, and provides the generic request() escape hatch for tests.
+// Lifts one promise into an Effect that fails with an Error. callback (not
+// tryPromise) keeps the lifting primitive in the subset the static tier
+// already proves: tryPromise's options record carries two functions, which
+// the subset rules ban as a value.
+function lift<A>(p: () => Promise<A>): Effect<A, Error> {
+  return callback<A, Error>((resume) => {
+    p().then(
+      (a) => resume(succeed(a)),
+      (e: unknown) => resume(fail(e instanceof Error ? e : new Error(String(e)))),
+    );
+  });
+}
+
+// An Effect that succeeds with void.
+const VOID: Effect<void, Error> = succeed(undefined);
+
+export class AcpClient {
+  _inner: AcpInnerClient;
+  _transport: ProcTransport;
+  _proc: cp.ChildProcess;
+  // Generic-request id counter. The wire id is the string "c<n>" so these
+  // requests never collide with the inner client's numeric ids (1, 2, 3...);
+  // the public RpcResponse keeps the historical numeric shape.
+  _requestId = 1;
+
+  constructor(proc: cp.ChildProcess, onNotification: (n: RpcNotification) => void) {
+    this._proc = proc;
+    this._transport = new ProcTransport(proc);
+    this._inner = new AcpInnerClient({
+      name: "coordinate",
+      version: "0.7.5",
+      transport: this._transport,
+      timeoutMs: 30000,
+      promptTimeoutMs: 3600000,
+    });
+    // Route @chttp/acp notifications to the legacy callback (session/update etc.)
+    this._inner.onNotification((n: JsonRpcRequest) => {
+      const params = n.params === undefined ? {} : (n.params as Record<string, unknown>);
+      onNotification({ method: n.method, params: params });
+    });
+  }
+
+  // The @chttp/acp client underneath, for callers that want the full surface.
+  inner(): AcpInnerClient {
+    return this._inner;
+  }
+
+  // The ProcTransport underneath, exposed for callers that need to send raw
+  // JSON-RPC requests or responses (e.g. session/load when the agent does not
+  // advertise the capability, or test doubles that need to craft responses).
+  transport(): ProcTransport {
+    return this._transport;
+  }
+
+  // ---------- reverse-request handlers ----------
+  //
+  // ACP is bidirectional: the agent can call back into the client for a
+  // permission decision, a file read or write, a terminal, or an
+  // elicitation. @chttp/acp dispatches those and answers the agent; these
+  // pass-throughs let a caller install the decision policy without knowing
+  // the package's internals.
+
+  onPermissionRequest(h: (p: SessionRequestPermissionParams) => unknown): this {
+    this._inner.onPermissionRequest(h);
+    return this;
+  }
+
+  onFsReadTextFile(h: (p: FsReadTextFileParams) => unknown): this {
+    this._inner.onFsReadTextFile(h);
+    return this;
+  }
+
+  onFsWriteTextFile(h: (p: FsWriteTextFileParams) => unknown): this {
+    this._inner.onFsWriteTextFile(h);
+    return this;
+  }
+
+  onTerminalCreate(h: (p: TerminalCreateParams) => unknown): this {
+    this._inner.onTerminalCreate(h);
+    return this;
+  }
+
+  onTerminalOutput(h: (p: TerminalOutputParams) => unknown): this {
+    this._inner.onTerminalOutput(h);
+    return this;
+  }
+
+  onTerminalWaitForExit(h: (p: TerminalWaitForExitParams) => unknown): this {
+    this._inner.onTerminalWaitForExit(h);
+    return this;
+  }
+
+  onTerminalKill(h: (p: TerminalKillParams) => unknown): this {
+    this._inner.onTerminalKill(h);
+    return this;
+  }
+
+  onTerminalRelease(h: (p: TerminalReleaseParams) => unknown): this {
+    this._inner.onTerminalRelease(h);
+    return this;
+  }
+
+  onElicitation(h: (p: ElicitationCreateParams) => unknown): this {
+    this._inner.onElicitation(h);
+    return this;
+  }
+
+  notify(method: string, params: Record<string, unknown>): void {
+    this._inner.notify(method, params);
+  }
+
+  // Generic request/response: sends a JSON-RPC call and returns the raw envelope.
+  // Uses a string-prefixed id space ("c1", "c2"...) to avoid colliding with the
+  // inner client's numeric ids (1, 2, 3...).
+  request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<RpcResponse> {
+    return runPromise(this.requestEffect(method, params, timeoutMs));
+  }
+
+  requestEffect(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+  ): Effect<RpcResponse, Error> {
+    const rid = this._requestId;
+    this._requestId = this._requestId + 1;
+    const strId = "c" + String(rid);
+    const req: JsonRpcRequest = {
+      jsonrpc: "2.0",
+      id: strId,
+      method: method,
+      params: params,
+    };
+    return lift(() => this._transport.request(req, timeoutMs)).pipe(
+      flatMap((res) =>
+        // Map the raw JsonRpcResponse to coordinate's RpcResponse envelope.
+        // The id is our numeric counter, not the wire id.
+        succeed({
+          id: rid,
+          result: res.result === undefined ? null : (res.result as Record<string, unknown>),
+          error:
+            res.error === undefined ? null : { code: res.error.code, message: res.error.message },
+        }),
+      ),
+    );
   }
 
   // initialize: verify the protocol handshake before any session work.
@@ -279,37 +578,71 @@ export class AcpClient {
   // thin wrappers over these, so the daemon can drive the turn as one Effect
   // program while the tests can still await a promise.
   initializeEffect(): Effect<void, Error> {
-    return this.requestEffect("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }, 30000).pipe(mapResponse((r) => {
-      if (r.error !== null) {
-        throw new Error("initialize failed: " + r.error.message);
-      }
-    }));
+    return lift(() => this._inner.initialize()).pipe(
+      flatMap((res) => {
+        if (res === undefined) {
+          return fail(new Error("initialize failed: no result"));
+        }
+        // res is InitializeResult; we just need it to succeed.
+        return VOID;
+      }),
+    );
   }
 
   newSessionEffect(cwd: string): Effect<string, Error> {
-    return this.requestEffect("session/new", { cwd: cwd, mcpServers: [] }, 60000).pipe(mapResponse((r) => {
-      if (r.error !== null || r.result === null) {
-        throw new Error("session/new failed: " + (r.error === null ? "no result" : r.error.message));
-      }
-      return String(r.result["sessionId"]);
-    }));
+    return lift(() => this._inner.newSession({ cwd: cwd, mcpServers: [] })).pipe(
+      flatMap((sid) => {
+        if (sid === undefined || sid === null) {
+          return fail(new Error("session/new failed: no sessionId in result"));
+        }
+        return succeed(String(sid));
+      }),
+    );
   }
 
   loadSessionEffect(sessionId: string, cwd: string): Effect<void, Error> {
-    return this.requestEffect("session/load", { sessionId: sessionId, cwd: cwd, mcpServers: [] }, 60000).pipe(mapResponse((r) => {
-      if (r.error !== null) {
-        throw new Error("session/load failed: " + r.error.message);
+    // Try the typed loadSession first (it checks the agent's loadSession
+    // capability). If the agent doesn't advertise it, fall back to a raw
+    // session/load request so the AGENT's own error ("unknown session")
+    // surfaces instead of a client-side capability refusal.
+    return lift(async () => {
+      try {
+        await this._inner.loadSession({ sessionId: sessionId, cwd: cwd, mcpServers: [] });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!msg.includes("does not advertise loadSession")) {
+          throw e;
+        }
+        const rid = this._requestId;
+        this._requestId = this._requestId + 1;
+        const req: JsonRpcRequest = {
+          jsonrpc: "2.0",
+          id: "c" + String(rid),
+          method: "session/load",
+          params: { sessionId: sessionId, cwd: cwd, mcpServers: [] },
+        };
+        const res = await this._transport.request(req, 60000);
+        if (res.error !== undefined && res.error !== null) {
+          // oxlint-disable-next-line preserve-caught-error -- throwing agent error, not caught error
+          throw new Error("session/load failed: " + res.error.message, {
+            cause: new Error("JSON-RPC " + String(res.error.code) + ": " + res.error.message),
+          });
+        }
       }
-    }));
+    }).pipe(flatMap((_res) => VOID));
   }
 
   promptEffect(sessionId: string, text: string): Effect<string, Error> {
-    return this.requestEffect("session/prompt", { sessionId: sessionId, prompt: [{ type: "text", text: text }] }, 3600000).pipe(mapResponse((r) => {
-      if (r.error !== null) {
-        throw new Error("session/prompt failed: " + r.error.message);
-      }
-      return stopReasonOf(r.result);
-    }));
+    return lift(() =>
+      this._inner.prompt(sessionId, [{ type: "text", text: text } as ContentBlock]),
+    ).pipe(
+      flatMap((res) => {
+        if (res === undefined || res === null) {
+          return fail(new Error("session/prompt failed: no result"));
+        }
+        return succeed(stopReasonOf(res as unknown as Record<string, unknown>));
+      }),
+    );
   }
 
   async newSession(cwd: string): Promise<string> {
@@ -327,7 +660,7 @@ export class AcpClient {
   cancel(sessionId: string): boolean {
     // Best-effort notification, like the Python _acp_cancel: failures are swallowed.
     try {
-      this.notify("session/cancel", { sessionId: sessionId });
+      this._inner.cancel(sessionId);
       return true;
     } catch {
       return false;
@@ -369,7 +702,8 @@ export function acpPayloadOf(p: q.Payload): AcpPayload {
     cwd: r["cwd"] === null || r["cwd"] === undefined ? process.cwd() : String(r["cwd"]),
     prompt: String(r["prompt"]),
     registry: (r["registry"] === undefined ? null : String(r["registry"])) || null,
-    session: (r["session"] === undefined || r["session"] === null ? null : String(r["session"])) || null,
+    session:
+      (r["session"] === undefined || r["session"] === null ? null : String(r["session"])) || null,
   };
 }
 
@@ -478,7 +812,10 @@ export function startAcpJob(
             handle.sessionId = created;
             q.setSession(db, jid, owner, created);
           }
-          return yield* handle.client.promptEffect(handle.sessionId === null ? "" : handle.sessionId, payload.prompt);
+          return yield* handle.client.promptEffect(
+            handle.sessionId === null ? "" : handle.sessionId,
+            payload.prompt,
+          );
         });
         handle.done = true;
         handle.failure = stop === "end_turn" ? null : "stopReason: " + stop;

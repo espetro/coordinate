@@ -2,6 +2,12 @@
 
 All notable changes to coordinate are documented here. This file is generated and maintained by [changesets](https://github.com/changesets/changesets); entries before 0.3.0 were reconstructed retroactively from the release history.
 
+## 0.7.5
+
+### Patch Changes
+
+- 360004b: Fix two defects found during the 0.7.4 rollout. `coordinate cap set --machine-cap` wrote the cap into the machine-name setting (`machine`), so the recorded identity was lost and the cap never changed; `--repo-cap` had the same key confusion. Both now write their own setting key. `coordinate daemon restart` killed healthy running jobs one lease TTL after the handoff: the old daemon left its leases to expire and the new daemon's reaper killed the surviving process groups. A clean stop now releases its running jobs back to the queue with their process group and attempt counter intact, and the next daemon adopts a surviving process group instead of spawning a second attempt beside it.
+
 ## 0.7.4
 
 ### Patch Changes
